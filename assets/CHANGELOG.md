@@ -1,5 +1,21 @@
 # Muzakk Player changelog
 
+## 3.8
+- New words while a song plays: Colourising, Mistifying, Abnormalising, Darkening, Decaying, Dousing, Hyping, Annulling, Cannibalising, Glistening, Indexing, Rampaging, Steven Wilsonifying, Demoralising (and Vibing).
+- YouTube History now keeps the last 1000 songs (was 300).
+- Suggested: the right side of the message area lists 20 songs YouTube Music suggests for what you're playing (song, artist, length). Scroll it; double-click a song to play it (the rest of the list follows, and ♪ marks the one playing); drag a song onto a playlist; right-click for Add to queue, Add to playlist, Copy YouTube link and more. Drag the divider to give it more or less room. The list changes when you start a song yourself anywhere in the player; Next/Previous, the next song playing by itself and songs from the list keep it.
+- Song list: drag a column's edge in the header to resize it, drag a column's title to move it, right-click the header to show or hide columns, or use Settings › Song list columns to show, hide, size and order them. New columns: Year, Genre, Disc, Format, Bitrate and File name.
+- Muzakk Editor: Smart Extend rebuilt. Instead of looping one part, it rebuilds the song from its own sections with beat-matched, blended transitions (no hard cuts; the bass swaps on the downbeat while the rest crossfades), avoids repeating the same part over and over, and keeps the intro and the ending. It takes longer than before. Extended songs are called "Title (Extended)". It never changes the speed or pitch of the song.
+- Muzakk Editor: new Voice Remover (experimental): takes the voices out of the selected segments, or keeps only the voices. Works on stereo songs with the singer in the middle. Smart Extend and Voice Remover are now in the Experimental menu.
+- Muzakk Editor: a loading bar in the middle of the editor while Smart Extend, Voice Remover or Export work.
+- The Muzakk Editor has its own button in the top bar, after Start Visualizer.
+- Drag the playing song (the line with the song name above the progress bar) onto a playlist to add it.
+- Double-click a playlist's name to play it from its first song.
+- All Artists folds and unfolds like Playlists.
+- Click the version number next to Muzakk Player at the top to open this changelog.
+- Visualizers: Spectrum Bars in pastels (mint, aqua, blue, lavender, pink) like the Halo Reach theme, instead of mainly green.
+- Visualizers: the modifiers panel has an × button, closes when you click on the animation, and closes by itself after a few seconds unused.
+
 ## 3.7
 - Visualizers: Oscilloscope is now first in the list.
 - Mini player: shows just "song - artist", Previous / Play / Next as text buttons, and the song's progress (4:56/5:05) on the right; scroll it to skip forward or back. The hint now sits inside the command box, and the × button is gone (Full player does the same).

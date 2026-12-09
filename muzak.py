@@ -60,12 +60,12 @@ except ImportError:
     Image = ImageTk = None
 
 APP_NAME = "Muzakk Player"
-__version__ = "3.7.0"
+__version__ = "3.8.0"
 EXTENSIONS = {".mp3", ".flac", ".wav"}
 ALL_ARTISTS = "\u0000all"
 YT_HISTORY = "\u0000yt"         # side-tree ids; playlists are "p\x01<name>"
 PLAYLISTS = "\u0000pl"
-HISTORY_MAX = 300
+HISTORY_MAX = 1000                  # 3.8 (was 300)
 
 
 def _data_dir():
@@ -126,7 +126,11 @@ C = {
 GRADIENT = [C["claude"], C["pink"], C["purple"], C["blue"]]
 SPINNER = "·✢✳✶✻✽✻✶✳✢"   # · ✢ ✳ ✶ ✻ ✽ ...
 VERBS = ["Grooving", "Vibing", "Jamming", "Bopping", "Noodling", "Shredding", "Boogieing",
-         "Rocking", "Swaying", "Humming", "Headbanging", "Moonwalking", "Riffing", "Crooning"]
+         "Rocking", "Swaying", "Humming", "Headbanging", "Moonwalking", "Riffing", "Crooning",
+         # 3.8: the owner's own words
+         "Colourising", "Mistifying", "Abnormalising", "Darkening", "Decaying", "Dousing",
+         "Hyping", "Annulling", "Cannibalising", "Glistening", "Indexing", "Rampaging",
+         "Steven Wilsonifying", "Demoralising"]
 
 
 # --------------------------------------------------------------------------- #
@@ -627,12 +631,27 @@ def read_track(path):
         "track": _num(_first(tags, "tracknumber", "0")),
         "disc": _num(_first(tags, "discnumber", "0")),
         "length": float(length),
+        # 3.8: for the optional song list columns
+        "year": (re.search(r"\d{4}", _first(tags, "date", "")) or [""])[0],
+        "genre": _first(tags, "genre", ""),
+        "bitrate": int((getattr(audio.info, "bitrate", 0) or 0) // 1000),
     }
 
 
 def sort_key(t):
     return (t["artist"].casefold(), t["album"].casefold(), t["disc"], t["track"],
             t["title"].casefold())
+
+
+def parse_time(text):
+    """"4:05" or "1:02:03" -> seconds, or 0."""
+    try:
+        sec = 0
+        for part in text.strip().split(":"):
+            sec = sec * 60 + int(part)
+        return sec
+    except (ValueError, AttributeError):
+        return 0
 
 
 def fmt_time(sec):
@@ -868,6 +887,72 @@ class YouTube:
                 m["length"] = float(info["duration"])
             return m["stream"], m["headers"]
 
+    # ---- YouTube Music (3.8: the suggestions panel) ----------------------- #
+    # YouTube Music's own web API ("WEB_REMIX" client) gives clean song titles and
+    # artists (youtube.com gives video titles like "X - Y (Official Video) [4K]").
+    YTM_API = "https://music.youtube.com/youtubei/v1/"
+    YTM_CTX = {"client": {"clientName": "WEB_REMIX", "clientVersion": "1.20241127.01.00",
+                          "hl": "en"}}
+    YTM_SONGS = "EgWKAQIIAWoKEAkQBRAKEAMQBA%3D%3D"       # search filter: songs only
+
+    def _ytm(self, endpoint, body):
+        import urllib.request
+        req = urllib.request.Request(
+            f"{self.YTM_API}{endpoint}?prettyPrint=false",
+            data=json.dumps({"context": self.YTM_CTX, **body}).encode(),
+            headers={"Content-Type": "application/json", "User-Agent": "Mozilla/5.0",
+                     "Origin": "https://music.youtube.com"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            return json.load(r)
+
+    @staticmethod
+    def _walk(o, key):
+        """Every value stored under `key` anywhere in a JSON tree, in document order."""
+        if isinstance(o, dict):
+            for k, v in o.items():
+                if k == key:
+                    yield v
+                else:
+                    yield from YouTube._walk(v, key)
+        elif isinstance(o, list):
+            for v in o:
+                yield from YouTube._walk(v, key)
+
+    @staticmethod
+    def _runs(o):
+        return "".join(r.get("text", "") for r in (o or {}).get("runs", []))
+
+    def ytm_song(self, query):
+        """The YouTube Music video id of the best song match for a search, or None."""
+        d = self._ytm("search", {"query": query, "params": self.YTM_SONGS})
+        for row in self._walk(d, "musicResponsiveListItemRenderer"):
+            vid = next(self._walk(row.get("playlistItemData") or row, "videoId"), None)
+            if vid:
+                return vid
+        return None
+
+    def ytm_radio(self, vid, n=20):
+        """YouTube Music's radio ("up next") for a song: up to n track dicts, the
+        song itself left out. Blocks."""
+        d = self._ytm("next", {"videoId": vid, "playlistId": "RDAMVM" + vid,
+                               "isAudioOnly": True})
+        out, seen = [], {vid}
+        for r in self._walk(d, "playlistPanelVideoRenderer"):
+            v = r.get("videoId")
+            if not v or v in seen:
+                continue
+            seen.add(v)
+            by = self._runs(r.get("longBylineText") or r.get("shortBylineText"))
+            artist = by.split(" • ")[0].strip() or "YouTube"
+            out.append({"path": "yt:" + v, "title": self._runs(r.get("title")) or v,
+                        "artist": artist, "track_artist": "", "album": "YouTube",
+                        "track": 0, "disc": 0,
+                        "length": float(parse_time(self._runs(r.get("lengthText"))) or 0),
+                        "live": False, "web": f"https://www.youtube.com/watch?v={v}"})
+            if len(out) >= n:
+                break
+        return out
+
     def update(self):
         """Download the latest yt-dlp if newer. Returns (old, new or None). Blocks."""
         import urllib.request
@@ -977,7 +1062,7 @@ def download_file(url, target, progress=None):
 # when there is no album (the usual case for YouTube downloads).
 # --------------------------------------------------------------------------- #
 DOWNLOADS = (RES_DIR / "DOWNLOADS_ENABLED").exists() or os.environ.get("MUZAKK_DOWNLOADS") == "1"
-BUILD_TAG = "3.7" if DOWNLOADS else ""
+BUILD_TAG = "3.8" if DOWNLOADS else ""
 MUZAKK_DIRNAME = "Muzakk Files"
 _BAD_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _RESERVED = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
@@ -2190,110 +2275,575 @@ def beat_features(mono, sr, beats):
 
 
 # --------------------------------------------------------------------------- #
-# Smart Extend (3.3, experimental, Muzakk Editor): find passages that repeat
-# and loop them. Beats i < j make a good loop when the 16 beats from i sound
-# like the 16 from j (and the 4 before them do too): jumping back from j to i
-# then goes unnoticed. The song is rebuilt as
-#   [0, j1) + [i1, j1) x n1 + [j1, j2) + [i2, j2) x n2 + ... + [jk, end)
-# with a short crossfade at every jump, cut just before the beat.
+# Smart Extend (3.3; rebuilt in 3.8, Muzakk Editor). The song is rebuilt from
+# its own sections instead of looping one passage: it is cut into beats, bars
+# and sections (intro and outro are kept where they are), every pair of bar
+# lines whose surroundings sound alike becomes a possible transition, and a
+# search tries thousands of routes through the song for one that reaches the
+# target length with the best transitions and the least repetition (no part
+# more than twice if it can help it, never straight back to what was just
+# heard). Each transition is rendered without a cut: the incoming part is
+# time-warped beat by beat onto the outgoing one, aligned to the sample, the
+# highs crossfade over 2-8 beats while the bass swaps on the downbeat, with
+# fade curves that keep the level steady and a gentle level match afterwards.
+# Slow on purpose: quality over speed.
 # --------------------------------------------------------------------------- #
-def find_loops(feat, beats, start_s, end_s, min_beats=16, ahead=16, behind=4, keep=4):
-    """Loops [(score, i, j)], best first, not overlapping each other."""
-    n = len(feat)
-    if n < min_beats + ahead + behind + 2:
+SX_CTX = 8                 # beats compared on each side of a transition
+SX_MIN_RUN = 16            # at least this many beats between two transitions
+
+
+def downbeat_phase(mono, sr, beats, feat):
+    """Which of every 4 beats starts a bar (0-3): bass hits and chord changes
+    land on bar lines."""
+    if len(beats) < 16:
+        return 0
+    mag = _stft_mag(mono, 2048, 512)
+    fps = sr / 512
+    freqs = np.fft.rfftfreq(2048, 1 / sr)
+    low = mag[:, (freqs > 35) & (freqs < 160)].sum(axis=1)
+    fr = np.clip((beats * fps).astype(int), 0, len(mag) - 3)
+    lowb = np.array([low[a:a + 3].mean() for a in fr])
+    lowb = (lowb - lowb.mean()) / (lowb.std() + 1e-9)
+    change = np.concatenate([[0.0], 1 - (feat[1:] * feat[:-1]).sum(axis=1)])
+    change = (change - change.mean()) / (change.std() + 1e-9)
+    score = [lowb[p::4].mean() + change[p::4].mean() for p in range(4)]
+    return int(np.argmax(score))
+
+
+def section_bounds(barf, k=4):
+    """Bar indices where a new section starts (checkerboard novelty on the
+    bar-by-bar self-similarity)."""
+    n = len(barf)
+    if n < 2 * k + 2:
         return []
+    S = barf @ barf.T
+    g = np.exp(-0.5 * ((np.arange(2 * k) - k + 0.5) / k) ** 2)
+    sign = np.where(np.arange(2 * k) < k, -1.0, 1.0)
+    kern = np.outer(g * sign, g * sign)
+    nov = np.zeros(n)
+    for t in range(k, n - k):
+        nov[t] = (kern * S[t - k:t + k, t - k:t + k]).sum()
+    v = nov[k:n - k]
+    th = v.mean() + 0.3 * v.std()
+    out = []
+    for t in range(k, n - k):
+        if nov[t] > th and nov[t] == nov[max(0, t - 2):t + 3].max():
+            if not out or t - out[-1] >= 4:
+                out.append(t)
+    return out
+
+
+def context_similarity(feat, ctx=SX_CTX):
+    """D[i, j]: how alike the beats around i are to those around j (the beats
+    right at the transition count most)."""
+    n = len(feat)
     S = feat @ feat.T
     D = np.zeros_like(S)
-    for k in range(-behind, ahead):
-        a, b = max(0, -k), min(n, n - k)
+    W = 0.0
+    for k in range(-ctx, ctx):
+        w = 1.0 - abs(k + 0.5) / (ctx + 1)
         sh = np.full_like(S, -1.0)
-        sh[a:b, a:b] = S[a + k:b + k, a + k:b + k]
-        D += sh
-    D /= ahead + behind
-    ok = (beats > start_s + 2) & (beats < end_s - 8)
-    ok[:behind] = False
-    ok[n - ahead:] = False
-    i, j = np.meshgrid(np.arange(n), np.arange(n), indexing="ij")
-    L = j - i
-    valid = ok[:, None] & ok[None, :] & (L >= min_beats)
-    bonus = np.where(L % 16 == 0, 0.04, np.where(L % 8 == 0, 0.02,
-                                                 np.where(L % 4 == 0, 0.0, -0.08)))
-    score = np.where(valid, D + bonus, -9.0)
-    order = np.argsort(score, axis=None)[::-1]
-    picked = []
-    for flat in order[:20000]:
-        s = float(score.flat[flat])
-        if s < 0.55:
+        a, b = max(0, -k), min(n, n - k)
+        if b > a:
+            sh[a:b, a:b] = S[a + k:b + k, a + k:b + k]
+        D += w * sh
+        W += w
+    return D / W
+
+
+def _beat_db(mono, sr, beats, ctx=4):
+    """Loudness (dB) around each beat, over +-ctx beats."""
+    b = np.clip((beats * sr).astype(int), 0, len(mono))
+    b = np.append(b, len(mono))
+    c = np.concatenate([[0.0], np.cumsum(mono.astype("float64") ** 2)])
+    out = np.zeros(len(beats))
+    for i in range(len(beats)):
+        a, z = b[max(0, i - ctx)], b[min(len(beats), i + ctx)]
+        out[i] = 10 * np.log10((c[z] - c[a]) / max(1, z - a) + 1e-10)
+    return out
+
+
+def find_jumps(D, beats, dbs, phase, bounds, lo, hi, thresh, per_origin=5, cap=400):
+    """Possible transitions [(quality, i, j)]: play up to bar line i, carry on
+    from bar line j. Both inside [lo, hi] (intro and outro stay put)."""
+    n = len(beats)
+    down = np.arange(phase, n, 4)
+    down = down[(down >= max(lo, SX_CTX)) & (down <= min(hi, n - SX_CTX - 1))]
+    if len(down) < 3:
+        return []
+    I, J = np.meshgrid(down, down, indexing="ij")
+    q = D[np.ix_(down, down)].copy()
+    q += np.where((I - J) % 16 == 0, 0.03, 0.0)          # same place in a 4-bar phrase
+    bset = np.zeros(n, bool)
+    for b in bounds:
+        bset[max(0, b - 4):b + 5] = True
+    q += np.where(bset[I] & bset[J], 0.04, 0.0)          # section to section
+    q -= 0.04 * np.maximum(0, np.abs(dbs[I] - dbs[J]) - 1.0)       # louder/quieter part
+    q[np.abs(I - J) < 16] = -9
+    out = []
+    for r in range(len(down)):
+        row = q[r]
+        for c in np.argsort(row)[::-1][:per_origin]:
+            if row[c] < thresh:
+                break
+            out.append((float(row[c]), int(down[r]), int(down[c])))
+    out.sort(reverse=True)
+    return out[:cap]
+
+
+def _route_cost(path, beats, dur, L, T, n):
+    """How bad a route is: weak transitions, distance from the target length,
+    repetition (squared, so it is spread out), going straight back to what was
+    just heard, reusing a transition, short runs."""
+    added = sum(beats[i] - beats[j] for i, j, _, _ in path)
+    err = L + added - T
+    cost = (abs(err) / max(0.03 * T, 5.0)) ** 2
+    plays = np.zeros(n)
+    last = np.full(n, -1e9)
+    t, start = 0.0, 0
+    seen = set()
+    for i, j, q, h in path:
+        plays[start:i] += 1
+        last[start:i] = t + np.cumsum(dur[start:i])
+        t += beats[i] - beats[start]
+        cost += 4.0 * (1 - q) + 0.25
+        if i - start < 32:                             # short runs feel choppy
+            cost += 0.3
+        if (i, j) in seen:
+            cost += 0.8
+        seen.add((i, j))
+        if (t - last[j:j + 16]).min() < 45:            # straight back to what was just heard
+            cost += 0.6
+        start = j
+    plays[start:] += 1
+    if n - start < 32:
+        cost += 0.3
+    again = np.maximum(0, plays - 1)
+    cost += (again ** 2 * dur).sum() / 90.0
+    cap = max(2, int(np.ceil(T / L)))                  # 3x longer: three plays are fair
+    cost += (np.maximum(0, plays - cap) * dur).sum() / 10.0
+    return cost
+
+
+def _route_ok(path, n):
+    start = 0
+    for k, (i, j, q, h) in enumerate(path):
+        if i - h < start + (SX_CTX if k == 0 else SX_MIN_RUN) or j + h + SX_MIN_RUN > n - 1:
+            return False
+        start = j
+    return True
+
+
+def plan_route(jumps, beats, L, T, n, seed=0, tries=6000, progress=None):
+    """Search for the best route: [(i, j, q, h)] transitions in playing order.
+    Thousands of random routes first, then the best one is polished by trying
+    to swap, add or drop single transitions while that helps."""
+    import bisect
+    rng = np.random.default_rng(seed)
+    period = float(np.median(np.diff(beats)))
+    by = {}
+    for q, i, j, h in jumps:
+        by.setdefault(i, []).append((q, j, h))
+    origins = sorted(by)
+    if not origins:
+        return None
+    dur = np.diff(np.append(beats, beats[-1] + period))
+    best, best_cost = None, 1e18
+    for t in range(tries):
+        if progress and t % 500 == 0:
+            progress(0.8 * t / tries)
+        rho = rng.uniform(0.05, 0.6)
+        minrun = int(rng.choice([24, 32, 32, 48, 64, 64, 96]))
+        sharp = rng.uniform(3, 10)
+        path, cur, added = [], 0, 0.0
+        while len(path) < 80:
+            k = bisect.bisect_left(origins, cur + minrun if path else cur + SX_CTX)
+            took = False
+            while k < len(origins):
+                i = origins[k]
+                need = T - (L + added)
+                opts = []
+                for q, j, h in by[i]:
+                    if h + j + SX_MIN_RUN > n - 1:
+                        continue
+                    g = beats[i] - beats[j]
+                    if g > 0 and need > 2 * period and g <= need * 1.3 + 4 * period:
+                        opts.append((q, j, g, h))
+                    elif g < 0 and need < -4 * period and -g <= -need * 1.3 + 4 * period:
+                        opts.append((q, j, g, h))
+                if opts and rng.random() < rho:
+                    w = np.maximum(1e-3, np.array([o[0] for o in opts])) ** sharp
+                    q, j, g, h = opts[int(rng.choice(len(opts), p=w / w.sum()))]
+                    path.append((i, j, q, h))
+                    added += g
+                    cur = j
+                    took = True
+                    break
+                k += 1
+            if not took:
+                break
+        cost = _route_cost(path, beats, dur, L, T, n)
+        if cost < best_cost:
+            best, best_cost = path, cost
+    # polish: hill-climb with single changes
+    allj = [(i, j, q, h) for q, i, j, h in jumps]
+    for it in range(40):
+        if progress:
+            progress(0.8 + 0.2 * it / 40)
+        better = None
+        cands = []
+        for k in range(len(best) + 1):
+            if k < len(best):
+                cands.append(best[:k] + best[k + 1:])                      # drop one
+            for jm in allj:
+                cands.append(best[:k] + [jm] + best[k:])                    # add one
+                if k < len(best):
+                    cands.append(best[:k] + [jm] + best[k + 1:])            # swap one
+        for c in cands:
+            if not _route_ok(c, n):
+                continue
+            cc = _route_cost(c, beats, dur, L, T, n)
+            if cc < best_cost - 1e-6:
+                better, best_cost = c, cc
+        if better is None:
             break
-        a, b = divmod(int(flat), n)
-        if all(b <= q[1] or a >= q[2] for q in picked):
-            picked.append((s, a, b))
-            if len(picked) >= keep:
-                break
-    return picked
+        best = better
+    return best or None
 
 
-def plan_extension(loops, beats, extra):
-    """Choose how often to repeat each loop to add about `extra` seconds.
-    Returns {(i, j): repeats}."""
-    uses = {}
-    left = extra
-    if not loops:
-        return uses
-    cap = 8 if len(loops) == 1 else 3
-    lens = {(i, j): beats[j] - beats[i] for _, i, j in loops}
-    while left > 0:
-        free = [(s, i, j) for s, i, j in loops if uses.get((i, j), 0) < cap]
-        if not free:
-            if cap >= 8:
-                break
-            cap = 8                     # long target: let the loops repeat more
+def _band_split(x, sr, fc=180.0, width=80.0):
+    """(n, 2) -> (low, high) with a raised-cosine crossover; low + high == x."""
+    F = np.fft.rfft(x.astype("float64"), axis=0)
+    f = np.fft.rfftfreq(len(x), 1 / sr)
+    m = np.clip((fc + width / 2 - f) / width, 0, 1)
+    m = 0.5 - 0.5 * np.cos(np.pi * m)
+    low = np.fft.irfft(F * m[:, None], len(x), axis=0)
+    return low.astype("float32"), (x - low).astype("float32")
+
+
+def _env(x, sr):
+    """Onset-like envelope of mono audio (rectified change, ~2 ms smoothing)."""
+    d = np.abs(np.diff(x, prepend=x[:1]))
+    k = max(1, int(sr * 0.002))
+    return np.convolve(d, np.ones(k) / k, mode="same")
+
+
+def _xcorr_lag(x, y, M):
+    """Lag l in [-M, M] maximising sum x[t] * y[t + l + M] (y is x's length + 2M)."""
+    K = 1 << int(np.ceil(np.log2(len(y) + len(x))))
+    c = np.fft.irfft(np.fft.rfft(y, K) * np.conj(np.fft.rfft(x, K)), K)[:2 * M + 1]
+    nx = np.sqrt((x ** 2).sum()) + 1e-9
+    cs = np.concatenate([[0.0], np.cumsum(y ** 2)])
+    ny = np.sqrt(cs[np.arange(2 * M + 1) + len(x)] - cs[np.arange(2 * M + 1)]) + 1e-9
+    c = c / (nx * ny)
+    l = int(np.argmax(c))
+    return l - M, float(c[l])
+
+
+def _transition(data, sr, bs, i, j, h, q, period):
+    """Render one transition. bs: beat sample positions. Returns (audio of the
+    overlap, source sample where the incoming part carries on, gain applied to
+    the incoming part, output offset of the downbeat inside the overlap)."""
+    # 3.8: no time-stretch and no resampling: the incoming part plays at its own
+    # speed (pitch and tempo untouched), lined up on the downbeat. Overlaps whose
+    # beats would drift apart are not used (see sx_drift).
+    A, B = int(bs[i - h]), int(bs[i + h])
+    N = B - A
+    c = int(bs[i]) - A                                # the downbeat inside the overlap
+    s0 = int(bs[j]) - c                               # incoming sample at the overlap start
+    M = int(0.03 * sr)                                # alignment search: +-30 ms
+
+    def plain(start, margin):
+        """data[start - margin : start + N + margin], zero-padded at the ends."""
+        out = np.zeros((N + 2 * margin, 2), "float32")
+        a, b = start - margin, start + N + margin
+        lo, hi = max(0, a), min(len(data), b)
+        if hi > lo:
+            out[lo - a:hi - a] = data[lo:hi]
+        return out
+
+    out_mono = data[A:B].mean(axis=1)
+    in_mono = plain(s0, M).mean(axis=1)
+    # coarse: onset envelopes; fine: the waveform itself (+-1.5 ms)
+    lag, c1 = _xcorr_lag(_env(out_mono, sr), _env(in_mono, sr), M)
+    delta = 0.0
+    if c1 > 0.3:
+        delta = float(lag)
+        m2 = int(0.0015 * sr)
+        lo = M + lag - m2
+        seg = in_mono[max(0, lo):lo + N + 2 * m2]
+        if lo >= 0 and len(seg) == N + 2 * m2:
+            l2, c2 = _xcorr_lag(out_mono, seg, m2)
+            if c2 > 0.5:
+                delta += l2
+    delta = int(round(delta))
+    P = int(0.1 * sr)                                 # margin for the band split
+    inc = plain(s0 + delta, P)
+    lo_i, hi_i = max(0, A - P), min(len(data), B + P)
+    outg = np.zeros((N + 2 * P, 2), "float32")
+    outg[lo_i - (A - P):hi_i - (A - P)] = data[lo_i:hi_i]
+    # level: match the incoming part to the outgoing one (at most +-3 dB)
+    ro = np.sqrt((outg[P:P + N] ** 2).mean() + 1e-12)
+    ri = np.sqrt((inc[P:P + N] ** 2).mean() + 1e-12)
+    gain = float(np.clip(ro / ri, 0.71, 1.41))
+    inc *= gain
+    ol, oh = _band_split(outg, sr)
+    il, ih = _band_split(inc, sr)
+    ol, oh, il, ih = (x[P:P + N] for x in (ol, oh, il, ih))
+
+    def corr(a, b):
+        a, b = a.mean(axis=1), b.mean(axis=1)
+        return float(np.clip((a * b).sum() / (np.sqrt((a * a).sum() * (b * b).sum()) + 1e-9),
+                             0, 1))
+
+    def curves(u, r):
+        u = np.clip(u, 0, 1)
+        u = u * u * (3 - 2 * u)                       # smoothstep
+        a, b = np.sin(np.pi / 2 * u), np.cos(np.pi / 2 * u)
+        norm = np.sqrt(a * a + b * b + 2 * r * a * b)  # steady level for alike and unlike parts
+        return (b / norm).astype("float32")[:, None], (a / norm).astype("float32")[:, None]
+
+    x = np.arange(N, dtype="float64")
+    go, gi = curves((x / N - 0.1) / 0.8, corr(oh, ih))           # highs: across the overlap
+    W = period * sr * (1.0 if q >= 0.85 else 0.5)
+    bo, bi = curves((x - c + W / 2) / W, corr(ol, il))            # bass: swap on the downbeat
+    y = oh * go + ih * gi + ol * bo + il * bi
+    pk = np.abs(y).max()
+    if pk > 0.97:                                     # soft limit, inside the overlap only
+        a = np.abs(y)
+        y = np.where(a > 0.9, np.sign(y) * (0.9 + 0.1 * np.tanh((a - 0.9) / 0.1)), y)
+    cont = s0 + delta + N                             # the incoming part simply carries on
+    return y.astype("float32"), cont, gain, int(c)
+
+
+def sx_drift(bs, i, j, h):
+    """How far apart (in samples) the two parts' beats get across an overlap when
+    both play at their own speed, lined up on the downbeat."""
+    a = bs[i - h:i + h + 1] - bs[i]
+    b = bs[j - h:j + h + 1] - bs[j]
+    return float(np.abs(a - b).max())
+
+
+def _spec_steps(x, sr):
+    """Frame-to-frame spectral change (log magnitude) and 50 ms levels of mono x."""
+    mag = _stft_mag(x, 2048, 512)
+    lg = np.log1p(100 * mag[:, 2:700])
+    return np.abs(np.diff(lg, axis=0)).mean(axis=1)
+
+
+def audition(data, sr, bs, i, j, q, period):
+    """Render a transition at each overlap length and measure it: how much more
+    the sound changes across it than the song itself changes at both places,
+    and any bump or dip in level (phasing shows up as one). Returns
+    (penalty, best half-length in beats)."""
+    n = len(bs)
+    ctx = int(2 * period * sr)
+    best = (9.0, 1)
+    for h in (1, 2, 4):
+        if min(i, j) - h < 2 or max(i, j) + h > n - 3:
             continue
-        fits = [c for c in free if lens[c[1], c[2]] <= left * 1.25]
-        if fits:
-            s, i, j = max(fits)
-        else:
-            s, i, j = min(free, key=lambda c: lens[c[1], c[2]])
-            if lens[i, j] > left * 2:       # would overshoot by too much: stop here
-                break
-        uses[i, j] = uses.get((i, j), 0) + 1
-        left -= lens[i, j]
-    return uses
+        if sx_drift(bs, i, j, h) > 0.008 * sr:        # beats would flam: no stretching here
+            continue
+        A, B = int(bs[i - h]), int(bs[i + h])
+        if A - ctx < 0:
+            continue
+        y, cont, gain, c = _transition(data, sr, bs, i, j, h, q, period)
+        if cont + ctx > len(data):
+            continue
+        seq = np.concatenate([data[A - ctx:A], y, data[cont:cont + ctx] * gain]).mean(axis=1)
+        nat1 = data[A - ctx:B + ctx].mean(axis=1)
+        nat2 = data[int(bs[j - h]) - ctx:cont + ctx].mean(axis=1)
+        d, d1, d2 = (_spec_steps(x, sr) for x in (seq, nat1, nat2))
+        top = lambda v: float(np.percentile(v, 97))
+        scale = float(np.median(np.concatenate([d1, d2]))) + 1e-6
+        jump = max(0.0, top(d) - max(top(d1), top(d2))) / scale
+        rms = lambda v: float(np.sqrt((v ** 2).mean()) + 1e-9)
+        o = slice(ctx, ctx + len(y))
+        expect = np.sqrt(rms(nat1[o]) * rms(nat2[o]))
+        level = abs(20 * np.log10(rms(seq[o]) / expect))
+        pen = jump + 0.3 * max(0.0, level - 0.5) - 0.05 * h     # longer blends a little better
+        if pen < best[0]:
+            best = (pen, h)
+    return best
 
 
-def render_extension(data, sr, beats, uses, xfade=0.04, lead=0.02):
-    """Build the extended audio. Returns (audio, pieces) where pieces are
-    (start in the output, length, is_repeat) for drawing the seams."""
-    cut = lambda b: max(0, int((beats[b] - lead) * sr))
-    segs = []                       # (src_a, src_b, is_repeat)
-    pos = 0
-    for (i, j) in sorted(uses):
-        segs.append((pos, cut(j), False))
-        segs += [(cut(i), cut(j), True)] * uses[i, j]
-        pos = cut(j)
-    segs.append((pos, len(data), False))
-    segs = [s for s in segs if s[1] > s[0]]
-    total = sum(b - a for a, b, _ in segs)
-    h = max(1, int(xfade * sr / 2))
-    out = np.zeros((total + 2 * h, 2), "float32")
-    o = 0
+def render_route(data, sr, beats, route, period, progress=None):
+    """Build the extended audio. Returns (audio, pieces) with pieces
+    (start in the output, length, reused) split at each transition's downbeat."""
+    bs = np.round(beats * sr).astype(np.int64)
+    n = len(beats)
+    parts, out_len = [], 0
+    marks = []                                         # output sample of each downbeat
+    pos, ramp = 0, None                               # ramp: gain to ease back to 1
+    played = np.zeros(n, bool)
+    runs = []
+    start_beat = 0
+
+    def add(chunk):
+        nonlocal out_len, ramp
+        if ramp is not None:
+            g, left, total = ramp
+            k = min(len(chunk), left)
+            if k > 0:
+                done = total - left
+                env = g + (1 - g) * (np.arange(done, done + k) / total)
+                chunk = chunk.copy()
+                chunk[:k] *= env.astype("float32")[:, None]
+            ramp = None if left - k <= 0 else (g, left - k, total)
+        parts.append(chunk)
+        out_len += len(chunk)
+
+    for k, (i, j, q, h) in enumerate(route):
+        if progress:
+            progress(k / max(1, len(route)))
+        h = max(1, min(h, i, j, n - 1 - i, n - 1 - j))
+        A = int(bs[i - h])
+        if A < pos:                                    # too close to the last one: skip it
+            continue
+        runs.append((start_beat, i))
+        add(data[pos:A])
+        y, cont, gain, c = _transition(data, sr, bs, i, j, h, q, period)
+        marks.append(out_len + c)
+        add(y)
+        pos, start_beat = cont, j
+        ramp = (gain, int(16 * period * sr), int(16 * period * sr))
+    runs.append((start_beat, n))
+    add(data[pos:])
+    audio = np.concatenate(parts) if parts else data.copy()
+    bounds = [0] + marks + [len(audio)]
     pieces = []
-    for k, (a, b, rep) in enumerate(segs):
-        lo = max(0, a - h) if k else a          # overlap the neighbours by h each side
-        hi = min(len(data), b + h) if k < len(segs) - 1 else b
-        x = data[lo:hi].copy()
-        head, tail = a - lo, hi - b
-        if k:
-            f = min(len(x), head + h)
-            x[:f] *= (np.sin(np.linspace(0, np.pi / 2, f, dtype="float32")) ** 2)[:, None]
-        if k < len(segs) - 1:
-            f = min(len(x), tail + h)
-            x[len(x) - f:] *= (np.cos(np.linspace(0, np.pi / 2, f, dtype="float32")) ** 2)[:, None]
-        at = h + o - head
-        out[at:at + len(x)] += x
-        pieces.append((o, b - a, rep))
-        o += b - a
-    return out[h:h + total], pieces
+    for k, (a, b) in enumerate(runs):
+        reused = bool(played[a:b].any())
+        played[a:b] = True
+        o0, o1 = bounds[k], bounds[k + 1]
+        if o1 > o0:
+            pieces.append((o0, o1 - o0, reused))
+    return audio, pieces
+
+
+def smart_extend_audio(data, sr, target, progress=None):
+    """The whole Smart Extend: (audio, pieces, info) or None when the song has no
+    parts alike enough to move between. Blocks for a while (seconds per minute
+    of music). progress(fraction, text) is called along the way (any thread)."""
+    say = progress or (lambda f, t: None)
+    L = len(data) / sr
+    say(0.0, "Listening for the beat")
+    mono, asr = _ana_mono(data, sr)
+    env, fps = onset_envelope(mono, asr)
+    bpm = _tempo_coarse(env, fps)
+    if not bpm:
+        return None
+    bpm, first = beat_grid(env, fps, bpm)
+    start, end = music_span(mono, asr)
+    beats = track_beats(env, fps, bpm, first)
+    beats = beats[(beats > 0) & (beats < L - 0.5)]
+    n = len(beats)
+    if n < 64:
+        return None
+    period = float(np.median(np.diff(beats)))
+    say(0.06, "Finding bars and sections")
+    feat = beat_features(mono, asr, beats)
+    phase = downbeat_phase(mono, asr, beats, feat)
+    bars = np.arange(phase, n - 3, 4)
+    barf = np.array([feat[b:b + 4].mean(axis=0) for b in bars])
+    barf /= np.linalg.norm(barf, axis=1, keepdims=True) + 1e-9
+    bounds = [int(bars[b]) for b in section_bounds(barf)]
+    # the intro and the outro stay where they are
+    lo = int(np.searchsorted(beats, start + 16 * period))
+    hi = int(np.searchsorted(beats, end - 16 * period))
+    if bounds and beats[bounds[0]] < 0.3 * L:
+        lo = max(lo, bounds[0])
+    if bounds and beats[bounds[-1]] > 0.7 * L:
+        hi = min(hi, bounds[-1])
+    D = context_similarity(feat)
+    dbs = _beat_db(mono, asr, beats)
+    route, jumps = None, []
+    bs = np.round(beats * sr).astype(np.int64)
+    for thresh in (0.5, 0.4):
+        found = find_jumps(D, beats, dbs, phase, bounds, lo, hi, thresh, per_origin=6)
+        # audition the best candidates: render each one and listen for seams
+        jumps = []
+        cands = found[:200]
+        for k, (q, i, j) in enumerate(cands):
+            if k % 4 == 0:
+                say(0.15 + 0.45 * k / max(1, len(cands)),
+                    f"Trying out transitions ({k + 1} of {len(cands)})")
+            pen, h = audition(data, sr, bs, i, j, q, period)
+            if pen < 5:
+                jumps.append((q - 0.3 * pen, i, j, h))
+        if any(i > j for _, i, j, _ in jumps):
+            route = plan_route(jumps, beats, L, target, n, seed=len(data), tries=25000,
+                               progress=lambda f: say(0.6 + 0.3 * f, "Planning the route"))
+            if route:
+                break
+    if not route:
+        return None
+    audio, pieces = render_route(data, sr, beats, route, period,
+                                 progress=lambda f: say(0.9 + 0.1 * f,
+                                                        "Blending the transitions"))
+    say(1.0, "Done")
+    info = {"bpm": bpm, "transitions": len(route), "sections": len(bounds) + 1,
+            "quality": float(np.mean([q for _, _, q, _ in route])),
+            "route": [(float(beats[i]), float(beats[j]), h) for i, j, _, h in route]}
+    return audio, pieces, info
+
+
+# --------------------------------------------------------------------------- #
+# Voice Remover (3.8, experimental, Muzakk Editor). Lead vocals are almost always
+# mixed dead centre: the same sound in both speakers. In the frequency domain
+# (STFT, 4096 points), each moment/frequency is checked for how centred it is;
+# the centred part is taken out only in the voice range (~150 Hz - 7 kHz), so
+# kick and bass stay, and anything panned (guitars, keys, reverb) is untouched.
+# "Keep only voices" keeps that centred part instead. Needs a stereo song.
+# --------------------------------------------------------------------------- #
+def remove_voices(data, sr, keep=False, progress=None):
+    n_fft, hop = 4096, 1024
+    x = data.astype("float32")
+    mid = (x[:, 0] + x[:, 1]) * 0.5
+    side = (x[:, 0] - x[:, 1]) * 0.5
+    if float((side ** 2).mean()) < 0.002 * float((mid ** 2).mean()) + 1e-12:
+        raise ValueError("this song is mono (both speakers are the same), so the voices "
+                         "can't be told apart from the music")
+    win = np.sqrt(np.hanning(n_fft + 1)[:-1]).astype("float32")
+    pad = np.zeros((n_fft, 2), "float32")
+    xp = np.concatenate([pad, x, pad])
+    frames = 1 + (len(xp) - n_fft) // hop
+    out = np.zeros_like(xp)
+    f = np.fft.rfftfreq(n_fft, 1 / sr)
+    w = np.clip((f - 90) / 60, 0, 1)                              # bass stays
+    w *= np.clip(1 - (f - 7000) / 5000 * 0.7, 0.3, 1)             # cymbals mostly stay
+    w = w.astype("float32")[None, :]
+    idx = np.arange(n_fft)[None, :]
+    block = 256
+    for a in range(0, frames, block):
+        if progress:
+            progress(a / frames)
+        b = min(frames, a + block)
+        pos = (np.arange(a, b) * hop)[:, None] + idx
+        L = np.fft.rfft(xp[pos, 0] * win, axis=1)
+        R = np.fft.rfft(xp[pos, 1] * win, axis=1)
+        M, S = (L + R) * 0.5, (L - R) * 0.5
+        pm, ps = np.abs(M) ** 2, np.abs(S) ** 2
+        c = pm / (pm + ps + 1e-12)                                 # 1 = dead centre
+        g = np.clip((c - 0.5) / 0.5, 0, 1) ** 2
+        k = np.ones(3, "float32") / 3                              # smooth: less warble
+        g = np.apply_along_axis(lambda v: np.convolve(v, k, mode="same"), 0, g)
+        g = np.apply_along_axis(lambda v: np.convolve(v, k, mode="same"), 1, g)
+        mask = (g * w).astype("float32")
+        if keep:
+            Lo = Ro = mask * M
+        else:
+            Lo, Ro = L - mask * M, R - mask * M
+        lo = np.fft.irfft(Lo, n_fft, axis=1) * win
+        ro = np.fft.irfft(Ro, n_fft, axis=1) * win
+        for r in range(b - a):
+            p0 = (a + r) * hop
+            out[p0:p0 + n_fft, 0] += lo[r]
+            out[p0:p0 + n_fft, 1] += ro[r]
+    out /= 2.0                     # sqrt-Hann in and out = Hann; at 75 % overlap it sums to 2
+    if progress:
+        progress(1.0)
+    return out[n_fft:n_fft + len(x)].astype("float32")
 
 
 # --------------------------------------------------------------------------- #
@@ -2546,6 +3096,46 @@ def gradient(t):
 
 def _cw(ch):
     return 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+
+
+# 3.8: the song list's columns. key: (header, default width in characters or None
+# for "auto" (shares the free space by weight), weight, right-aligned, minimum width).
+# The settings keep the shown ones, in order, as [[key, width or None], ...].
+LIST_COLS = {
+    "num": ("#", 3, 0, True, 2),
+    "title": ("TITLE", None, 0.42, False, 6),
+    "artist": ("ARTIST", None, 0.26, False, 4),
+    "album": ("ALBUM", None, 0.32, False, 4),
+    "source": ("SOURCE", 10, 0, False, 4),
+    "time": ("TIME", 7, 0, True, 4),
+    "year": ("YEAR", 4, 0, True, 4),
+    "genre": ("GENRE", None, 0.18, False, 4),
+    "disc": ("DISC", 4, 0, True, 3),
+    "format": ("FORMAT", 6, 0, False, 3),
+    "bitrate": ("KBPS", 5, 0, True, 3),
+    "file": ("FILE NAME", None, 0.35, False, 6),
+}
+LIST_COLS_DEFAULT = [["num", None], ["title", None], ["artist", None], ["album", None],
+                     ["source", None], ["time", None]]
+LIST_COLS_TAGS = ("year", "genre", "bitrate")      # need tags older libraries lack
+LIST_COL_MAX = 120
+
+
+def clean_columns(cols):
+    """Settings value -> a valid column list (unknown keys dropped, title kept)."""
+    out, seen = [], set()
+    for c in cols if isinstance(cols, list) else []:
+        try:
+            key, w = c[0], c[1]
+        except (TypeError, IndexError, KeyError):
+            continue
+        if key in LIST_COLS and key not in seen:
+            w = None if w is None else max(LIST_COLS[key][4], min(LIST_COL_MAX, int(w)))
+            out.append([key, w])
+            seen.add(key)
+    if "title" not in seen:
+        return [list(c) for c in LIST_COLS_DEFAULT]
+    return out
 
 
 def fit(s, w):
@@ -3067,6 +3657,198 @@ class LogView(Backed, tk.Canvas):
                 x += font.measure(text)
 
 
+class SongDrag:
+    """3.8: drag songs out of a widget (the suggestions, the now-playing line) onto
+    a playlist, like rows of the track list. paths_at(event) -> paths or [];
+    on_drop(paths, x_root, y_root, released) is the player's _drop."""
+
+    def __init__(self, widget, paths_at, on_drop, label_of):
+        self.w, self.paths_at, self.on_drop, self.label_of = widget, paths_at, on_drop, label_of
+        self._start = self._label = None
+        widget.bind("<ButtonPress-1>", self._press, add="+")
+        widget.bind("<B1-Motion>", self._motion, add="+")
+        widget.bind("<ButtonRelease-1>", self._release, add="+")
+
+    @property
+    def dragging(self):
+        return self._label is not None
+
+    def _press(self, e):
+        paths = self.paths_at(e)
+        self._start = (paths, e.x_root, e.y_root) if paths else None
+
+    def _motion(self, e):
+        if not self._start:
+            return
+        paths, x0, y0 = self._start
+        if self._label is None:
+            if abs(e.x_root - x0) + abs(e.y_root - y0) < 8:
+                return
+            self._label = tk.Label(self.w.winfo_toplevel(), text=self.label_of(paths),
+                                   font=(MONO, 10), bg=C["cur_bg"], fg=C["hi"], padx=8, pady=3)
+            self.w.configure(cursor="hand2")
+        top = self.w.winfo_toplevel()
+        self._label.place(x=e.x_root - top.winfo_rootx() + 14, y=e.y_root - top.winfo_rooty() + 10)
+        self._label.lift()
+        self.on_drop(paths, e.x_root, e.y_root, False)
+
+    def _release(self, e):
+        if self._label is not None:
+            self._label.destroy()
+            self._label = None
+            self.w.configure(cursor="arrow")
+            self.on_drop(self._start[0], e.x_root, e.y_root, True)
+        self._start = None
+
+
+class SuggestView(Backed, tk.Canvas):
+    """3.8: the right half of the information area: up to 20 songs YouTube Music
+    suggests for what is playing (title - artist, duration). Double-click plays a
+    song, right-click opens its menu, the wheel scrolls."""
+    PADX, PADY = 12, 6
+
+    def __init__(self, master, on_play, on_menu, size=10):
+        self.font = tkfont.Font(family=MONO, size=size)
+        self.bold = tkfont.Font(family=MONO, size=size, weight="bold")
+        self.symf = tkfont.Font(family=SYM, size=size)
+        self.on_play, self.on_menu = on_play, on_menu
+        self.rows = []              # track dicts
+        self.note = ("Play something to see suggestions", "faint")
+        self.seed = ""              # what the suggestions are for (shown in the header)
+        self.playing = None         # path of the suggestion playing now (gets ♪)
+        self._top, self._hover, self._job = 0, None, None
+        self._lh = self.font.metrics("linespace") + 1
+        super().__init__(master, bd=0, highlightthickness=0, bg=C["bg"], cursor="arrow",
+                         takefocus=0, width=1, height=1)
+        self.bind("<Configure>", lambda e: self._schedule())
+        self.bind("<Motion>", self._motion)
+        self.bind("<Leave>", lambda e: self._set_hover(None))
+        self.bind("<Double-Button-1>", self._dclick)
+        self.bind("<Button-3>", self._rclick)
+        self.bind("<MouseWheel>", lambda e: self.scroll(-3 if e.delta > 0 else 3))
+        self.bind("<Button-4>", lambda e: self.scroll(-3))
+        self.bind("<Button-5>", lambda e: self.scroll(3))
+        self._bd_init()
+
+    def refit(self):
+        self._lh = self.font.metrics("linespace") + 1
+        self._schedule()
+
+    def show(self, rows=None, note=None, seed=None):
+        """rows: the suggestions; note: (text, colour) shown instead of rows."""
+        if rows is not None:
+            self.rows, self._top, self._hover = rows, 0, None
+        self.note = note
+        if seed is not None:
+            self.seed = seed
+        self._schedule()
+
+    def set_playing(self, path):
+        if path != self.playing:
+            self.playing = path
+            self._schedule()
+
+    def _visible(self):
+        return max(1, (self.winfo_height() - 2 * self.PADY) // self._lh - 1)   # - header
+
+    def scroll(self, n):
+        last = max(0, len(self.rows) - self._visible())
+        self._top = max(0, min(last, self._top + n))
+        self._schedule()
+        return "break"
+
+    def _row_at(self, y):
+        i = int((y - self.PADY) // self._lh) - 1
+        if i < 0 or self.note:
+            return None
+        i += self._top
+        return i if i < len(self.rows) else None
+
+    def _set_hover(self, i):
+        if i != self._hover:
+            self._hover = i
+            self.configure(cursor="hand2" if i is not None else "arrow")
+            self._schedule()
+
+    def _motion(self, e):
+        self._set_hover(self._row_at(e.y))
+
+    def _dclick(self, e):
+        i = self._row_at(e.y)
+        if i is not None:
+            self.on_play(i)
+
+    def _rclick(self, e):
+        i = self._row_at(e.y)
+        if i is not None:
+            self.on_menu(i, e.x_root, e.y_root)
+
+    def _schedule(self):
+        if self._job is None:
+            self._job = self.after_idle(self._draw)
+
+    def _render(self):
+        self._schedule()
+
+    @staticmethod
+    def _cut(text, n):
+        return text if len(text) <= n else (text[:max(0, n - 1)] + "…" if n > 0 else "")
+
+    @paletted
+    def _draw(self):
+        self._job = None
+        self.delete("t")
+        cell = max(1, self.font.measure("0"))
+        W = self.winfo_width()
+        cols = max(10, (W - 2 * self.PADX) // cell)
+        y = self.PADY + self._lh / 2
+        head = [("♫ ", "red", self.font), ("Suggested", "dim", self.bold)]
+        if self.rows and not self.note:
+            head += [(f"  {self._top + 1}-{min(len(self.rows), self._top + self._visible())}"
+                      f" of {len(self.rows)}", "faint", self.font)]
+        x = self.PADX
+        for text, col, font in head:
+            self.create_text(x, y, anchor="w", text=text, font=font,
+                             fill=self._ink(col.split()[-1]), tags="t")
+            x += font.measure(text)
+        if self.seed:
+            left = cols - (x - self.PADX) // cell - 6
+            if left > 4:
+                self.create_text(x, y, anchor="w", font=self.font, tags="t",
+                                 fill=self._ink("faint"),
+                                 text="  for " + self._cut(self.seed, left))
+        if self.note:
+            self.create_text(self.PADX, y + self._lh, anchor="w", text=self.note[0],
+                             font=self.font, fill=self._ink(self.note[1]), tags="t")
+            return
+        for n, m in enumerate(self.rows[self._top:self._top + self._visible()]):
+            i = self._top + n
+            y = self.PADY + (n + 1) * self._lh + self._lh / 2
+            if i == self._hover:
+                self.create_rectangle(self.PADX - 6, y - self._lh / 2, W - self.PADX + 6,
+                                      y + self._lh / 2, fill=C["cur_bg_idle"], width=0,
+                                      tags="t")
+            # 3.8: "♪ title - artist  4:05", the length right after the artist
+            now = m["path"] == self.playing
+            mark = "♪ " if now else "  "
+            dur = fmt_time(m["length"]) if m.get("length") else ""
+            room = cols - len(mark) - (len(dur) + 2 if dur else 0)
+            title = self._cut(m["title"], max(4, room * 2 // 3) if len(m["artist"]) > room // 3
+                              else room - len(m["artist"]) - 3)
+            artist = self._cut(m["artist"], room - len(title) - 3)
+            x = self.PADX
+            for text, col, font in ((mark, "claude", self.font),
+                                    (title, "claude_hi" if now else "fg",
+                                     self.bold if now else self.font),
+                                    (" - " if artist else "", "faint", self.font),
+                                    (artist, "cyan", self.font),
+                                    ("  " + dur if dur else "", "dim", self.font)):
+                if text.strip():
+                    self.create_text(x, y, anchor="w", text=text, font=font,
+                                     fill=self._ink(col), tags="t")
+                x += font.measure(text)
+
+
 class SideTree(Backed, tk.Canvas):
     """The side tree (playlists, artists, albums) drawn on a Canvas so the window
     picture shows through. It answers the ttk.Treeview calls the player uses and
@@ -3084,6 +3866,7 @@ class SideTree(Backed, tk.Canvas):
         self._tag_fg, self._tag_bg = {}, {}
         self._yscroll = None
         self._focused, self._job = False, None
+        self.on_activate = None     # 3.8: (iid) on a double-click on a row
         super().__init__(master, bd=0, highlightthickness=0, bg=C["bg"], cursor="arrow",
                          takefocus=1, width=200, height=200)
         self.bind("<Configure>", lambda e: self._schedule())
@@ -3265,6 +4048,8 @@ class SideTree(Backed, tk.Canvas):
     def _dclick(self, e):
         iid = self.identify_row(e.y)
         n = self.nodes.get(iid)
+        if n and self.on_activate:
+            self.on_activate(iid)
         if n and n["kids"]:
             depth = self._rows[self._index(iid)][1]
             if e.x >= 6 + depth * self.INDENT + 14:
@@ -3381,6 +4166,11 @@ class TrackList(tk.Frame):
         self.on_select = on_select  # () when the selection changes
         self.source_of = None       # path -> "local" | "youtube" | "downloaded"
         self.has_preset = None      # path -> True when the song has a saved preset (3.3)
+        self.columns = [list(c) for c in LIST_COLS_DEFAULT]   # 3.8, see LIST_COLS
+        self.on_columns = None      # (columns) after a column was resized by dragging
+        self.on_header_menu = None  # (x_root, y_root) on right-click on the header
+        self._resize = None         # (column index, start x, start width) while dragging
+        self._coldrag = None        # (column index, start x, moved) while moving a column
         self._press = None          # (row, x_root, y_root) of a left-press, for dragging
         self._defer = None          # row to single-select on release (press inside a selection)
         self._drag = None           # floating label while dragging
@@ -3411,6 +4201,7 @@ class TrackList(tk.Frame):
         cv.bind("<B1-Motion>", self._motion)
         cv.bind("<ButtonRelease-1>", self._release)
         cv.bind("<Button-3>", self._rclick)
+        cv.bind("<Motion>", self._hover)
         cv.bind("<MouseWheel>", lambda e: self.scroll(-3 if e.delta > 0 else 3))
         cv.bind("<Button-4>", lambda e: self.scroll(-3))
         cv.bind("<Button-5>", lambda e: self.scroll(3))
@@ -3457,16 +4248,68 @@ class TrackList(tk.Frame):
         self._chars = max(40, (e.width - 2 * self.PADX) // self.cw)
         self._schedule()
 
-    def _cols(self):
-        rest = self._chars - 33     # mark 2, num 4, gaps 5x2, source 10, time 7
-        tw = max(10, int(rest * 0.42))
-        aw = max(8, int(rest * 0.26))
-        return tw, aw, max(8, rest - tw - aw)
+    LEAD, GAP = 2, 2                # the ♪/► mark; space between columns
+
+    def set_columns(self, cols):
+        self.columns = clean_columns(cols)
+        self._schedule()
+
+    def _layout(self):
+        """[(key, width in characters)] of the shown columns: fixed ones as set,
+        "auto" ones share what is left of the window by weight."""
+        cols = self.columns
+        fixed = sum(w if w is not None else LIST_COLS[k][1] or 0 for k, w in cols)
+        room = self._chars - self.LEAD - fixed - self.GAP * (len(cols) - 1)
+        auto = [(k, LIST_COLS[k][2] or 0.2) for k, w in cols if w is None
+                and LIST_COLS[k][1] is None]
+        total = sum(wt for _, wt in auto) or 1
+        out = []
+        for k, w in cols:
+            if w is None and LIST_COLS[k][1] is not None:
+                w = LIST_COLS[k][1]
+            elif w is None:
+                w = max(LIST_COLS[k][4], int(room * (LIST_COLS[k][2] or 0.2) / total))
+            out.append((k, w))
+        return out
+
+    def _cell(self, t, key, w, src, look, solid, playing, cur):
+        """(text, palette key, bold) of one column of one row, not yet padded."""
+        yt = is_stream(t["path"])
+        hi = "hi" if solid else None
+        if key == "num":
+            return (str(t["track"]) if t["track"] else "", "faint", False)
+        if key == "title":
+            dot = "● " if self.has_preset and self.has_preset(t["path"]) else "  "
+            col = ("claude_hi", True) if playing else (("hi", True) if cur else (look[0], False))
+            return (dot + fit(t["title"], max(1, w - 2)).rstrip(), col[0], col[1])
+        if key == "artist":
+            return (t["track_artist"] or t["artist"], look[1], False)
+        if key == "album":
+            return ("—" if yt else t["album"], hi or ("faint" if yt else "purple"), False)
+        if key == "source":
+            return (src, look[2], False)
+        if key == "time":
+            return (fmt_time(t["length"]) if t["length"] or not yt else "live",
+                    hi or "yellow", False)
+        if key == "year":
+            return (str(t.get("year") or ""), hi or "dim", False)
+        if key == "genre":
+            return (t.get("genre") or "", hi or "green", False)
+        if key == "disc":
+            return (str(t["disc"]) if t.get("disc") else "", "faint", False)
+        if key == "format":
+            ext = "stream" if yt else Path(t["path"]).suffix.lstrip(".").lower()
+            return (ext, hi or "cyan", False)
+        if key == "bitrate":
+            return (str(t.get("bitrate") or ""), hi or "yellow", False)
+        if key == "file":
+            return ("—" if yt else Path(t["path"]).name, hi or "dim", False)
+        return ("", "faint", False)
 
     def _row(self, i):
-        """One row as [(text, palette key, bold)], left to right."""
+        """One row as [(text, palette key, bold)], left to right, each padded to its
+        column (plus the gap)."""
         t = self.rows[i]
-        tw, aw, lw = self._cols()
         playing, cur = t["path"] == self.playing, i == self.cursor
         yt = is_stream(t["path"])
         src = self.source_of(t["path"]) if self.source_of else ("youtube" if yt else "local")
@@ -3477,18 +4320,49 @@ class TrackList(tk.Frame):
         if solid:
             look = ("hi", "hi", "hi")           # whole row in the selected-text colour
         mark = "♪ " if playing else ("► " if cur else "  ")
-        title = ("claude_hi", True) if playing else (("hi", True) if cur else (look[0], False))
-        return [(mark, "claude" if playing else "green", False),
-                (f'{t["track"]:>3} ' if t["track"] else "    ", "faint", False),
-                ("● " if self.has_preset and self.has_preset(t["path"]) else "  ",
-                 "hi" if solid else "yellow", False),
-                (fit(t["title"], tw) + "  ", title[0], title[1]),
-                (fit(t["track_artist"] or t["artist"], aw) + "  ", look[1], False),
-                (fit("—" if yt else t["album"], lw) + "  ",
-                 "hi" if solid else ("faint" if yt else "purple"), False),
-                (fit(src, 10) + "  ", look[2], False),
-                (f'{fmt_time(t["length"]) if t["length"] or not yt else "live":>7}',
-                 "hi" if solid else "yellow", False)]
+        out = [(mark, "claude" if playing else "green", False)]
+        for key, w in self._layout():
+            text, col, bold = self._cell(t, key, w, src, look, solid, playing, cur)
+            text = fit(text, w)
+            if LIST_COLS[key][3]:               # right-aligned
+                text = text.rstrip().rjust(w) if len(text.rstrip()) <= w else text
+            out.append((text + " " * self.GAP, col, bold))
+        return out
+
+    def _edges(self):
+        """x of each column's right edge (the middle of the gap after it), in px."""
+        x, out = self.LEAD, []
+        for _, w in self._layout():
+            x += w
+            out.append(self.PADX + (x + self.GAP / 2) * self.cw)
+            x += self.GAP
+        return out
+
+    def _col_spans(self):
+        """[(left px, right px)] of each shown column."""
+        x, out = self.LEAD, []
+        for _, w in self._layout():
+            out.append((self.PADX + x * self.cw, self.PADX + (x + w) * self.cw))
+            x += w + self.GAP
+        return out
+
+    def _col_target(self, x, src):
+        """Where a column dragged to x would go: its new index."""
+        mids = [(a + b) / 2 for k, (a, b) in enumerate(self._col_spans()) if k != src]
+        return sum(1 for m in mids if m < x)
+
+    def _edge_at(self, e):
+        if e.y >= self.hh:
+            return None
+        for i, x in enumerate(self._edges()):
+            if abs(e.x - x) <= max(4, self.cw * 0.8):
+                return i
+        return None
+
+    def _hover(self, e):
+        if self._resize is None and not self._press:
+            self.canvas.configure(cursor="sb_h_double_arrow" if self._edge_at(e) is not None
+                                  else "arrow")
 
     def _schedule(self):
         if self._job is None:
@@ -3500,9 +4374,13 @@ class TrackList(tk.Frame):
         cv = self.canvas
         cv.delete("row")
         w = cv.winfo_width()
-        tw, aw, lw = self._cols()
-        head = ("  " + "   #" + "  " + fit("TITLE", tw) + "  " + fit("ARTIST", aw) + "  "
-                + fit("ALBUM", lw) + "  " + fit("SOURCE", 10) + "  " + "   TIME")
+        head = " " * self.LEAD
+        for key, wd in self._layout():
+            name, _, _, right, _ = LIST_COLS[key]
+            if key == "title":
+                name = "  " + name                  # over the title, not the ● column
+            name = fit(name, wd)
+            head += (name.rstrip().rjust(wd) if right else name) + " " * self.GAP
         faint = cv._ink("faint")                # readable on a picture
         cv.create_text(self.PADX, self.hh // 2, anchor="w", text=head, font=self.font,
                        fill=faint, tags="row")
@@ -3653,6 +4531,15 @@ class TrackList(tk.Frame):
 
     def _click(self, e):
         self.text.focus_set()
+        edge = self._edge_at(e)
+        if edge is not None:                    # 3.8: drag a column edge to resize it
+            self._resize = (edge, e.x, self._layout()[edge][1])
+            return "break"
+        if e.y < self.hh:                       # 3.8: drag a column title to move it
+            for k, (a, b) in enumerate(self._col_spans()):
+                if a <= e.x <= b:
+                    self._coldrag = (k, e.x, False)
+            return "break"
         i = self._hit(e)
         self._press = self._defer = None
         if not 0 <= i < len(self.rows):
@@ -3681,6 +4568,32 @@ class TrackList(tk.Frame):
     # drag rows (onto a playlist in the side tree)
     @paletted
     def _motion(self, e):
+        if self._coldrag is not None:
+            k, x0, moved = self._coldrag
+            if not moved and abs(e.x - x0) < 6:
+                return "break"
+            self._coldrag = (k, x0, True)
+            cv = self.canvas
+            cv.configure(cursor="fleur")
+            cv.delete("coldrag")
+            spans = self._col_spans()
+            t = self._col_target(e.x, k)
+            rest = [sp for n, sp in enumerate(spans) if n != k]
+            mx = rest[t][0] - self.cw if t < len(rest) else rest[-1][1] + self.cw
+            cv.create_rectangle(mx - 1, 2, mx + 1, self.hh - 2, fill=C["claude"], width=0,
+                                tags="coldrag")
+            name = LIST_COLS[self.columns[k][0]][0]
+            cv.create_text(e.x, self.hh // 2, text=name, font=self.bold, fill=C["claude_hi"],
+                           tags="coldrag")
+            return "break"
+        if self._resize is not None:
+            i, x0, w0 = self._resize
+            key = self.columns[i][0]
+            w = max(LIST_COLS[key][4], min(LIST_COL_MAX, w0 + round((e.x - x0) / self.cw)))
+            if self.columns[i][1] != w:
+                self.columns[i][1] = w
+                self._schedule()
+            return "break"
         if not self._press or not 0 <= self._press[0] < len(self.rows):
             return "break"
         paths = self._dragged()
@@ -3701,6 +4614,25 @@ class TrackList(tk.Frame):
         return "break"
 
     def _release(self, e):
+        if self._coldrag is not None:
+            k, _, moved = self._coldrag
+            self._coldrag = None
+            self.canvas.delete("coldrag")
+            self.canvas.configure(cursor="arrow")
+            if moved:
+                t = self._col_target(e.x, k)
+                col = self.columns.pop(k)
+                self.columns.insert(t, col)
+                self._schedule()
+                if t != k and self.on_columns:
+                    self.on_columns([list(c) for c in self.columns])
+            return "break"
+        if self._resize is not None:
+            self._resize = None
+            self.canvas.configure(cursor="arrow")
+            if self.on_columns:
+                self.on_columns([list(c) for c in self.columns])
+            return "break"
         if self._drag:
             self._drag.destroy()
             self._drag = None
@@ -3714,6 +4646,9 @@ class TrackList(tk.Frame):
     def _rclick(self, e):
         self.text.focus_set()
         i = self._hit(e)
+        if i < 0 and self.on_header_menu:       # 3.8: the header: choose columns
+            self.on_header_menu(e.x_root, e.y_root)
+            return "break"
         if 0 <= i < len(self.rows):
             if self.rows[i]["path"] in self.sel:
                 self.select(i, "move")          # act on the whole selection
@@ -3782,8 +4717,9 @@ EXPORT_FORMATS = [("mp3", 320, "MP3 320 kbps", "best MP3 quality"),
                   ("wav", 0, "WAV", "lossless, uncompressed")]
 
 
-def encode_audio(data, sr, path, fmt, tags, depth=16, bitrate=320):
-    """Write data as FLAC, WAV or MP3 through ffmpeg. Never overwrites (-n)."""
+def encode_audio(data, sr, path, fmt, tags, depth=16, bitrate=320, progress=None):
+    """Write data as FLAC, WAV or MP3 through ffmpeg. Never overwrites (-n).
+    progress(fraction) follows how much ffmpeg has taken in (3.8)."""
     ff = find_tool("ffmpeg")
     if not ff:
         raise RuntimeError("ffmpeg not found")
@@ -3802,9 +4738,29 @@ def encode_audio(data, sr, path, fmt, tags, depth=16, bitrate=320):
         if v:
             cmd += ["-metadata", f"{k}={v}"]
     pcm = np.clip(data, -1.0, 1.0).astype("float32").tobytes()
-    r = subprocess.run(cmd + [str(path)], input=pcm, capture_output=True, creationflags=NO_WINDOW)
-    if r.returncode:
-        raise RuntimeError(r.stderr.decode("utf-8", "replace").strip()[-200:] or "ffmpeg failed")
+    if progress is None:
+        r = subprocess.run(cmd + [str(path)], input=pcm, capture_output=True,
+                           creationflags=NO_WINDOW)
+        code, err = r.returncode, r.stderr
+    else:                               # fed in pieces: ffmpeg's pace is the progress
+        import tempfile
+        with tempfile.TemporaryFile() as errf:
+            pr = subprocess.Popen(cmd + [str(path)], stdin=subprocess.PIPE,
+                                  stdout=subprocess.DEVNULL, stderr=errf,
+                                  creationflags=NO_WINDOW)
+            step = 1 << 20
+            try:
+                for a in range(0, len(pcm), step):
+                    pr.stdin.write(pcm[a:a + step])
+                    progress(min(1.0, (a + step) / max(1, len(pcm))))
+                pr.stdin.close()
+            except (BrokenPipeError, OSError):
+                pass
+            code = pr.wait()
+            errf.seek(0)
+            err = errf.read()
+    if code:
+        raise RuntimeError(err.decode("utf-8", "replace").strip()[-200:] or "ffmpeg failed")
     if fmt == "wav":                    # ffmpeg writes no ID3 into WAV: add the tags here
         try:
             names = {"album_artist": "albumartist", "MUZAKKED": "muzakked"}
@@ -3964,6 +4920,65 @@ class Clip:
 
     def copy(self):
         return Clip(self.src, self.start, self.length, self.pos, self.name, self.color, self.meta)
+
+
+class ProgressCard:
+    """3.8: a loading bar in the middle of a page (the Muzakk Editor's Smart Extend
+    and export). Work threads call update(fraction, text) at any time; the card
+    shows it every 100 ms until close()."""
+    W = 380
+
+    def __init__(self, parent, title):
+        self.state = {"f": 0.0, "text": ""}
+        self.outer = tk.Frame(parent, bg=C["claude"])
+        box = tk.Frame(self.outer, bg=C["panel"], padx=20, pady=14)
+        box.pack(padx=1, pady=1)
+        heading(box, "✻ " + title, "panel", size=11, sym=True).pack(anchor="w")
+        self.bar = tk.Canvas(box, width=self.W, height=12, bg=C["bg"], highlightthickness=1,
+                             highlightbackground=C["line"], bd=0)
+        self.bar.pack(pady=(10, 6))
+        row = tk.Frame(box, bg=C["panel"])
+        row.pack(fill="x")
+        self.text = tk.Label(row, text="", font=(MONO, 9), fg=C["dim"], bg=C["panel"],
+                             anchor="w")
+        self.text.pack(side="left")
+        self.pct = tk.Label(row, text="0 %", font=(MONO, 9, "bold"), fg=C["yellow"],
+                            bg=C["panel"])
+        self.pct.pack(side="right")
+        self.outer.place(relx=0.5, rely=0.5, anchor="center")
+        self.outer.lift()
+        self._shown, self._open = None, True
+        self._tick()
+
+    def update(self, f, text=None):
+        self.state["f"] = max(self.state["f"], min(1.0, float(f)))   # never goes back
+        if text:
+            self.state["text"] = text
+
+    def _tick(self):
+        if not self._open:
+            return
+        try:
+            f, text = self.state["f"], self.state["text"]
+            if (f, text) != self._shown:
+                self._shown = (f, text)
+                self.bar.delete("all")
+                w = int(self.W * f)
+                if w > 0:
+                    self.bar.create_rectangle(0, 0, w, 14, fill=C["claude"], width=0)
+                self.pct.configure(text=f"{int(f * 100)} %")
+                self.text.configure(text=text)
+            self.outer.lift()
+            self.outer.after(100, self._tick)
+        except tk.TclError:
+            self._open = False
+
+    def close(self):
+        self._open = False
+        try:
+            self.outer.destroy()
+        except tk.TclError:
+            pass
 
 
 class Overlay:
@@ -4142,8 +5157,9 @@ class Editor:
                           ("Echo…", self.fx_echo), ("Reverb…", self.fx_reverb),
                           ("Speed…", self.fx_speed), ("Reverse", self.fx_reverse)):
             self._button(bar3, text, cmd, fg="purple")
-        self._button(bar3, "Smart Extend…", self.smart_extend, fg="yellow", side="right")
-        heading(bar3, "EXPERIMENTAL", "bg", size=8).pack(side="right", padx=(12, 2))
+        # 3.8: the experimental tools share one drop-down menu
+        self._exp_btn = self._button(bar3, "Experimental ►", self._experimental_menu,
+                                     fg="yellow", side="right")
         tk.Label(bar3, text="apply to the selected segments", font=(MONO, 8), fg=C["dim"],
                  bg=C["bg"]).pack(side="left", padx=(6, 0))
         tk.Frame(w, height=1, bg=C["line"]).pack(side="top", fill="x")
@@ -5106,10 +6122,68 @@ class Editor:
             return padded
         self._fx(f"reverb {round(amt * 100)}%", rev)
 
+    def _experimental_menu(self):
+        b = self._exp_btn
+        m = self.app._menu()
+        m.add_command(label="Smart Extend…", command=self.smart_extend)
+        m.add_command(label="Voice Remover…", command=self.voice_remover)
+        self.app.popup_menu(m, b.winfo_rootx(), b.winfo_rooty() + b.winfo_height())
+
+    # ---- Voice Remover (3.8, experimental) ------------------------------ #
+    def voice_remover(self):
+        """Take the voices out of the selected segments (or keep only them)."""
+        targets = self.sel or ([c for c, _, _ in self._region_parts()] if self.region else [])
+        targets = list({id(c): c for c in targets}.values())
+        if not targets:
+            return self.msg("select a range (Select tool) or segments (Move tool) first", "red")
+        if getattr(self, "_card", None):
+            return self.msg("an experimental tool is already working", "red")
+        i = self.app.ask_choice(
+            "Voice Remover  (experimental)",
+            [("Remove voices", "keeps the music (karaoke)"),
+             ("Keep only voices", "removes the music (a cappella)")],
+            current=0, ok_text="Apply", parent=self.win,
+            note="Works on stereo songs with the singer in the middle, as most are. "
+                 "Some of the voice may remain, and centred instruments get quieter. "
+                 "Undo puts the song back.")
+        if i is None:
+            return
+        keep = i == 1
+        segs = [np.array(c.src.data[c.start:c.start + c.length], dtype="float32")
+                for c in targets]
+        sr = self.sr
+        card = self._card = ProgressCard(self.win, "Voice Remover")
+
+        def work():
+            out = []
+            for k, seg in enumerate(segs):
+                tell = (lambda f, k=k: card.update((k + f) / len(segs),
+                                                   f"Listening for voices "
+                                                   f"(segment {k + 1} of {len(segs)})"))
+                out.append(remove_voices(seg, sr, keep, tell))
+            return out
+
+        def done(res, e):
+            card.close()
+            self._card = None
+            if not self.win.winfo_exists():
+                return
+            if e:
+                return self.msg(f"Voice Remover: {e}", "red")
+            if any(self.track_of(c) is None for c in targets):
+                return self.msg("a segment was removed meanwhile", "red")
+            self._push_undo()
+            for clip, new in zip(targets, res):
+                clip.src, clip.start, clip.length = Src(new), 0, len(new)
+            self.redraw()
+            self.msg("voices kept, music removed" if keep else "voices removed", "green")
+        self.app.bg(work, done)
+
     # ---- Smart Extend (3.3, experimental) ------------------------------ #
     def smart_extend(self):
-        """Make one segment longer by looping the parts of the song that repeat
-        (a chorus, a groove), cut on the beat so the jumps are not heard."""
+        """Make one segment longer by rebuilding it from its own sections (3.8):
+        beat-matched transitions between parts that sound alike, blended with
+        crossfades, intro and outro kept. See smart_extend_audio."""
         targets = self.sel or ([c for c, _, _ in self._region_parts()] if self.region else [])
         targets = list({id(c): c for c in targets}.values())
         if len(targets) != 1:
@@ -5122,8 +6196,10 @@ class Editor:
         opts = [(f"{m:g}x longer", f"about {fmt_time(L * m)}") for m in (1.5, 2, 3)]
         opts.append(("Custom length…", "in minutes"))
         i = self.app.ask_choice("Smart Extend  (experimental)", opts, current=1, ok_text="Extend",
-                                note="Finds the parts of the song that repeat and loops them "
-                                     "on the beat. Undo puts the song back.")
+                                note="Rebuilds the song from its own sections, with "
+                                     "beat-matched, blended transitions between parts that "
+                                     "sound alike (the intro and the ending stay). This takes "
+                                     "a while. Undo puts the song back.")
         if i is None:
             return
         if i < 3:
@@ -5137,25 +6213,18 @@ class Editor:
         if T < L + 5:
             return self.msg(f"choose a length longer than {fmt_time(L)}", "red")
         data = clip.src.data[clip.start:clip.start + clip.length]
-        self.msg("Smart Extend: listening for the parts that repeat…", "yellow")
+        if getattr(self, "_card", None):
+            return self.msg("Smart Extend is already working", "red")
+        self.msg("Smart Extend: listening to the song and planning the transitions "
+                 "(this takes a while)…", "yellow")
+        card = self._card = ProgressCard(self.win, "Smart Extend")
 
         def work():
-            mono, asr = _ana_mono(data, sr)
-            env, fps = onset_envelope(mono, asr)
-            bpm = _tempo_coarse(env, fps)
-            if not bpm:
-                return None
-            bpm, first = beat_grid(env, fps, bpm)
-            start, end = music_span(mono, asr)
-            beats = track_beats(env, fps, bpm, first)
-            loops = find_loops(beat_features(mono, asr, beats), beats, start, end)
-            uses = plan_extension(loops, beats, T - L)
-            if not uses:
-                return None
-            audio, pieces = render_extension(data, sr, beats, uses)
-            return audio, pieces, uses, beats, bpm
+            return smart_extend_audio(data, sr, T, card.update)
 
         def done(res, e):
+            card.close()
+            self._card = None
             if not self.win.winfo_exists():
                 return
             if e:
@@ -5164,8 +6233,9 @@ class Editor:
             if track is None:
                 return self.msg("the segment was removed meanwhile", "red")
             if not res:
-                return self.msg("Smart Extend found no part that repeats cleanly enough", "red")
-            audio, pieces, uses, beats, bpm = res
+                return self.msg("Smart Extend found no parts alike enough to move between",
+                                "red")
+            audio, pieces, info = res
             self._push_undo()
             src = Src(audio)
             grow = len(audio) - clip.length
@@ -5174,12 +6244,15 @@ class Editor:
                     c.pos += grow
             alt = self.COLORS[(self.COLORS.index(clip.color) + 1) % len(self.COLORS)] \
                 if clip.color in self.COLORS else "yellow"
-            new, nloop = [], 0
-            for o, n, rep in pieces:
-                nloop += rep
-                name = f"{clip.name} (loop {nloop})" if rep else f"{clip.name} (extended)"
-                new.append(Clip(src, o, n, clip.pos + o, name, alt if rep else clip.color,
-                                clip.meta))
+            # 3.8: an extended song is "<title> (Extended)", also when it is exported
+            plain = lambda t: re.sub(r"\s*\(Extended\)$", "", t or "", flags=re.I)
+            base = plain(clip.name)
+            meta = dict(clip.meta)
+            meta["title"] = plain(meta.get("title") or base) + " (Extended)"
+            new = []
+            for o, n, rep in pieces:        # reused parts get the second colour
+                new.append(Clip(src, o, n, clip.pos + o, f"{base} (Extended)",
+                                alt if rep else clip.color, meta))
             clips = self.tracks[track]["clips"]
             clips.remove(clip)
             clips.extend(new)
@@ -5187,10 +6260,9 @@ class Editor:
             self.sel = new
             self.region = None
             self.redraw()
-            what = ", ".join(f"{(j - i) // 4} bars at {fmt_time(beats[i])} x{k}"
-                             for (i, j), k in sorted(uses.items()))
-            self.msg(f"extended to {fmt_time(len(audio) / sr)} ({bpm:.0f} BPM): looped {what}",
-                     "green")
+            self.msg(f"extended to {fmt_time(len(audio) / sr)} ({info['bpm']:.0f} BPM): "
+                     f"{info['transitions']} blended transitions across "
+                     f"{info['sections']} sections", "green")
         self.app.bg(work, done)
 
     # ---- playback ------------------------------------------------------ #
@@ -5326,7 +6398,9 @@ class Editor:
                 folder.mkdir(parents=True, exist_ok=True)
             except OSError:
                 made = []
-        name = unique_path(folder / (safe_name(f"{tags['title']} (muzakked)") + ext)).name
+        stem = tags["title"] if tags["title"].endswith("(Extended)") \
+            else f"{tags['title']} (muzakked)"          # 3.8: "Song (Extended)" as it is
+        name = unique_path(folder / (safe_name(stem) + ext)).name
         path = self.app.pick_path(
             "save", f"Export as {label}", str(folder) if folder.is_dir() else str(Path.home()),
             [(fmt.upper(), "*" + ext)], initialfile=name)
@@ -5350,15 +6424,19 @@ class Editor:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         data, sr = self.render(0, end), self.sr
         self.msg(f"exporting {os.path.basename(path)}…", "yellow")
+        card = ProgressCard(self.win, "Exporting " + os.path.basename(path))
+        card.update(0.0, f"{label}  ·  {fmt_time(len(data) / sr)}")
 
         def done(_res, e):
+            card.close()
             if e:
                 return self.msg(f"export failed: {e}", "red")
             self.dirty = False
             self.redraw()
             self.msg(f"exported and added to Muzakk Player: {path}", "blue")
             self.app.add_saved_track(path)
-        self.app.bg(lambda: encode_audio(data, sr, path, fmt, tags, depth, bitrate), done)
+        self.app.bg(lambda: encode_audio(data, sr, path, fmt, tags, depth, bitrate,
+                                         progress=card.update), done)
 
     # ---- closing -------------------------------------------------------- #
     def close(self, ask=True):
@@ -5505,8 +6583,15 @@ class PlayerPreview:
         self.cmd_text = tk.Label(box, text="/play neon rain", font=cmd_fonts.font, anchor="w",
                                  fg=C["fg"], bg=C["panel"])
         self.cmd_text.pack(side="left", fill="x", expand=True, ipady=6)
-        self.log = LogView(f, lines=3)
-        self.log.pack(side="bottom", fill="x")
+        info = BackCanvas(f)
+        info.pack(side="bottom", fill="x")
+        info.columnconfigure(0, weight=3, uniform="info")
+        info.columnconfigure(2, weight=2, uniform="info")
+        self.log = LogView(info, lines=3)
+        self.log.grid(row=0, column=0, sticky="nsew")
+        tk.Frame(info, width=1, bg=C["line"]).grid(row=0, column=1, sticky="ns", pady=6)
+        self.suggest = SuggestView(info, lambda i: None, lambda i, x, y: None)
+        self.suggest.grid(row=0, column=2, sticky="nsew")
         rule("bottom")
 
         now = BackCanvas(f)
@@ -5535,6 +6620,7 @@ class PlayerPreview:
         self.tree.pack(fill="both", expand=True, padx=(6, 0), pady=6)
         tk.Frame(panes, width=1, bg=C["line"]).pack(side="left", fill="y")
         self.tracklist = TrackList(panes, lambda: None)
+        self.tracklist.set_columns(app.list_columns)
         self.tracklist.source_of = src_of.get
         self.tracklist.pack(side="left", fill="both", expand=True)
         self._fill_tree()
@@ -5542,7 +6628,8 @@ class PlayerPreview:
         for area, wd, off in (("header", self.header, 0), ("header", theme_btn, -1),
                               ("header", mini_btn, -1), ("footer", self.footer, 0),
                               ("footer", self.hints, 0), ("command", cmd_fonts, 0),
-                              ("log", self.log, 0), ("now", self.now_line, 0),
+                              ("log", self.log, 0), ("log", self.suggest, 0),
+                              ("now", self.now_line, 0),
                               ("status", self.status, 0), ("status", pos, 0),
                               ("status", length, 0), ("side", self.tree, 0),
                               ("list", self.tracklist, 0)):
@@ -5555,12 +6642,12 @@ class PlayerPreview:
         t.insert("", "end", iid=YT_HISTORY, text="► YouTube History", tags=("yt",))
         t.insert("", "end", iid=PLAYLISTS, text="♪ Playlists", tags=("pls",), open=True)
         t.insert(PLAYLISTS, "end", iid="p\u0001Road trip", text="Road trip", tags=("pl",))
-        t.insert("", "end", iid=ALL_ARTISTS, text="♫ All Artists", tags=("all",))
+        t.insert("", "end", iid=ALL_ARTISTS, text="♫ All Artists", tags=("all",), open=True)
         for artist, albums, opened in (("Mira Vale", ["Orbit Songs"], False),
                                        ("Ozone Kids", ["Weather"], False),
                                        ("The Lanterns", ["Night Drive"], True)):
             aid = "a\u0001" + artist
-            t.insert("", "end", iid=aid, text=artist, open=opened, tags=("artist",))
+            t.insert(ALL_ARTISTS, "end", iid=aid, text=artist, open=opened, tags=("artist",))
             for al in albums:
                 t.insert(aid, "end", iid="l\u0001" + artist + "\u0001" + al, text=al,
                          tags=("album",))
@@ -5601,7 +6688,7 @@ class PlayerPreview:
         tl.render()
         parts = [("✻ ", "sym claude"), (APP_NAME, "claude bold")]
         if BUILD_TAG:
-            parts += [(f"  {BUILD_TAG}", "yellow")]
+            parts += [(f"  {BUILD_TAG}", "yellow c_ver")]
         self.header.set(parts + [("   │  ", "faint"), (f"{len(self.rows)} tracks", "dim")])
         song = self.rows[1]
         self.now_line.set([("✻ ", "sym claude")] + app._track_parts(song)
@@ -5616,6 +6703,9 @@ class PlayerPreview:
                       ("!  Type ", "dim"), ("/", "purple bold"), (" for commands.", "dim")])
         self.log.add([("● ", "green"), ("Playing  ", "dim")] + app._track_parts(song))
         self.log.add([("● ", "red"), ("Nothing found for \"neon rian\".", "fg")])
+        self.suggest.show([dict(r, path="yt:" + str(i)) for i, r in
+                           enumerate(self.rows[2:6])], None,
+                          f"{song['title']} - {song['artist']}")
         self.seekbar.redraw(True)
         self._replace()
 
@@ -6099,9 +7189,20 @@ class Vis:
 
 class VisBars(Vis):
     name = "Spectrum Bars"
+    # 3.8: pastels like the Halo Reach theme (mint, aqua, blue, lavender, pink),
+    # left to right, instead of the green-to-red sweep
+    PASTELS = ["#5ff0d2", "#5ae2ff", "#71a9ff", "#bcaaff", "#f0a6dc"]
+
+    @classmethod
+    def pastel(cls, f):
+        """The pastel gradient at f (0-1)."""
+        f = max(0.0, min(1.0, f)) * (len(cls.PASTELS) - 1)
+        k = min(int(f), len(cls.PASTELS) - 2)
+        return _mix_hex(cls.PASTELS[k], cls.PASTELS[k + 1], f - k)
 
     def build(self):
         self.N = N = self.n(48, 12, 128)
+        self.hue = [self.pastel(i / max(1, N - 1)) for i in range(N)]
         cv = self.cv
         self.bars = [cv.create_rectangle(0, 0, 0, 0, width=0) for _ in range(N)]
         self.caps = [cv.create_rectangle(0, 0, 0, 0, width=0, fill="#ffffff") for _ in range(N)]
@@ -6126,7 +7227,9 @@ class VisBars(Vis):
         for i, v in enumerate(vals):
             x0, x1 = i * bw + bw * 0.12, (i + 1) * bw - bw * 0.12
             top = base - v * h * 0.7
-            col = _hsv_hex(0.33 - 0.33 * v, 0.9, 0.55 + 0.45 * v)
+            # quiet bars sink towards the theme's navy, loud ones glow towards white
+            col = (_mix_hex(self.hue[i], "#ffffff", 0.45 * (v - 0.6) / 0.4) if v > 0.6 else
+                   _mix_hex("#0d2244", self.hue[i], 0.35 + 0.65 * v / 0.6))
             self.cv.coords(self.bars[i], x0, top, x1, base)
             self.cv.itemconfigure(self.bars[i], fill=col)
             pk = base - self.peak[i] * h * 0.7
@@ -6136,12 +7239,13 @@ class VisBars(Vis):
             if i in self.hang:
                 hb = v * h * (0.15 + 0.25 * self.var)
                 self.cv.coords(self.hang[i], x0, 0, x1, hb)
-                self.cv.itemconfigure(self.hang[i], fill=_hsv_hex(0.83 - 0.33 * v + 0.05 * math.sin(self.t),
-                                                                  0.85, 0.45 + 0.55 * v))
+                rev = self.pastel(1 - i / max(1, self.N - 1) + 0.05 * math.sin(self.t))
+                self.cv.itemconfigure(self.hang[i], fill=_mix_hex("#0d2244", rev, 0.4 + 0.6 * v))
             line += [(x0 + x1) / 2, pk - 10]
         if self.contour is not None and len(line) >= 4:
             self.cv.coords(self.contour, *line)
-            self.cv.itemconfigure(self.contour, fill=_hsv_hex(0.6 + self.t * 0.05, 0.7, 1.0))
+            self.cv.itemconfigure(self.contour, fill=_mix_hex(
+                self.pastel(0.5 + 0.5 * math.sin(self.t * 0.3)), "#ffffff", 0.35))
 
 
 class VisScope(Vis):
@@ -6862,6 +7966,7 @@ class Visualizer:
         self._p_alpha = None
         self._p_dirty = True
         self._drag_key = None
+        self._p_hot = None
         self._rebuild_job = None
         self.menu = None
         w = self.win = tk.Frame(app, bg="#000000")
@@ -6902,6 +8007,9 @@ class Visualizer:
                         ("<space>", app.toggle_pause)):
             cv.bind(seq, lambda e, fn=fn: (fn(), "break")[1])
         self._hide_job = None
+        self._p_touch = time.monotonic()    # 3.8: last time the panel was used
+
+    PANEL_IDLE = 6.0                        # 3.8: the panel closes after this long unused
 
     # -- control -- #
     def start(self):
@@ -6943,6 +8051,7 @@ class Visualizer:
         self.editing = not self.editing
         self._drag_key = None
         self._p_dirty = True
+        self._p_touch = time.monotonic()
         self.edit_btn.configure(text="● Edit" if self.editing else "Edit",
                                 fg=C["green"] if self.editing else C["claude_hi"])
         self.cv.focus_set()
@@ -7075,8 +8184,11 @@ class Visualizer:
         p["box"] = cv.create_rectangle(x0, y0, x0 + pw, y0 + 150, width=1, tags=("mods",))
         p["head"] = cv.create_text(x0 + 14, y0 + 16, anchor="w", font=(MONO, 10, "bold"),
                                    text="modifiers", tags=("mods",))
-        p["hint"] = cv.create_text(x0 + pw - 14, y0 + 16, anchor="e", font=(MONO, 9),
+        p["hint"] = cv.create_text(x0 + pw - 40, y0 + 16, anchor="e", font=(MONO, 9),
                                    text="double-click resets", tags=("mods",))
+        p["close_box"] = (x0 + pw - 30, y0 + 4, x0 + pw - 6, y0 + 28)      # 3.8: ×
+        p["close"] = cv.create_text(x0 + pw - 18, y0 + 16, font=(MONO, 13, "bold"), text="×",
+                                    tags=("mods",))
         tx0, tx1 = x0 + 104, x0 + pw - 74
         for i, (key, label, *_rest) in enumerate(VIS_MODS):
             y = y0 + 46 + i * 30
@@ -7115,6 +8227,7 @@ class Visualizer:
         cv.itemconfigure(p["box"], fill=k("#0d1016"), outline=k("#2a3040"))
         cv.itemconfigure(p["head"], fill=k("#ffffff"))
         cv.itemconfigure(p["hint"], fill=k("#6f7a8c"))
+        cv.itemconfigure(p["close"], fill=k("#ffffff" if self._p_hot == "close" else "#b8c4d8"))
         for key, r in p["rows"].items():
             acc = VIS_MOD[key][6]
             f = vis_mod_frac(key, m[key])
@@ -7153,7 +8266,7 @@ class Visualizer:
         for key, r in p["rows"].items():
             if abs(y - r["y"]) <= 14:
                 return ("row", key)
-        for name in ("save", "reset"):
+        for name in ("close", "save", "reset"):
             x0, y0, x1, y1 = p[name + "_box"]
             if x0 <= x <= x1 and y0 <= y <= y1:
                 return name
@@ -7162,7 +8275,12 @@ class Visualizer:
     def _motion(self, e):
         self._show_cursor()
         hit = self._hit(e.x, e.y)
-        self.cv.configure(cursor="hand2" if hit in ("save", "reset") else
+        if hit:
+            self._p_touch = time.monotonic()        # hovering keeps it open
+        hot = hit if hit == "close" else None
+        if hot != self._p_hot:
+            self._p_hot, self._p_dirty = hot, True
+        self.cv.configure(cursor="hand2" if hit in ("save", "reset", "close") else
                           "sb_h_double_arrow" if isinstance(hit, tuple) else "arrow")
 
     def _set_from_x(self, key, x):
@@ -7173,6 +8291,10 @@ class Visualizer:
         self.close_menu()
         self.cv.focus_set()
         hit = self._hit(e.x, e.y)
+        self._p_touch = time.monotonic()
+        if hit == "close" or (hit is None and self.editing):
+            self.toggle_edit()                      # 3.8: × or a click on the animation
+            return "break"
         if isinstance(hit, tuple):
             self._drag_key = hit[1]
             self._set_from_x(hit[1], e.x)
@@ -7185,6 +8307,7 @@ class Visualizer:
             return "break"
 
     def _drag(self, e):
+        self._p_touch = time.monotonic()
         if self._drag_key:
             self._set_from_x(self._drag_key, e.x)
 
@@ -7206,6 +8329,7 @@ class Visualizer:
         if not isinstance(hit, tuple):
             return
         key = hit[1]
+        self._p_touch = time.monotonic()
         v = self.mods()[key]
         if VIS_MOD[key][5]:
             v = v * (2 ** (0.125 if up else -0.125))
@@ -7258,8 +8382,17 @@ class Visualizer:
             self.cv.tag_raise("title")
         elif self.title:
             self.cv.itemconfigure("title", text="")
-        # the modifiers panel: open while Edit is on
+        # the modifiers panel: open while Edit is on; 3.8: after PANEL_IDLE s unused
+        # it fades out (half a second) and closes
         a = 1.0 if self.editing else 0.0
+        if self.editing and not self._drag_key:
+            idle = now - self._p_touch - self.PANEL_IDLE
+            if idle >= 0.5:
+                self.toggle_edit()
+                a = 0.0
+            elif idle > 0:
+                a = 1.0 - idle / 0.5
+                self._p_dirty = True
         if a != self._p_alpha or self._p_dirty:
             self._p_alpha, self._p_dirty = a, False
             self._panel_draw(a)
@@ -7767,6 +8900,11 @@ class Muzak(tk.Tk):
         self.cmd_history, self.hist_i = [], None
         self.sugg, self.sugg_i = [], 0
         self.verb, self.spin_i = VERBS[0], 0
+        self._sugg_seed = None          # 3.8 suggestions panel: the song they are for
+        self._sugg_req, self._sugg_cache = 0, {}
+        self._auto_play = False         # next/prev/automatic advance: keep the suggestions
+        self._sugg_playing = False      # playing from the suggestions list
+        self._sugg_queue = None         # the queue that list made (identity is checked)
 
         # the very first run: no settings and no library yet (setup runs once, never again)
         first_run = not SETTINGS_FILE.exists() and not LIBRARY_FILE.exists()
@@ -7779,6 +8917,13 @@ class Muzak(tk.Tk):
             setattr(self, k, FX_DEFAULTS[k])
         shown = s.get("fx_controls") if isinstance(s.get("fx_controls"), dict) else {}
         self.fx_shown = {k: bool(shown.get(k, True)) for k in FX_KEYS}
+        self.list_columns = clean_columns(s.get("list_columns", LIST_COLS_DEFAULT))   # 3.8
+        self._tag_fill = False          # 3.8: reading year/genre/bitrate for old entries
+        try:                            # 3.8: messages | suggestions divider (fraction)
+            self.info_split = max(0.2, min(0.85, float(s.get("info_split", 0.6))))
+        except (TypeError, ValueError):
+            self.info_split = 0.6
+        self._info_done = False
         self.render_job = None          # (title, fraction) while a song is being rendered
         # 3.7: kept by name ("visualizer_name"), since the list order changed; an older
         # settings.json only has the number in the 3.6 order
@@ -7958,6 +9103,7 @@ class Muzak(tk.Tk):
         self.after(200, self.tick)
         self.after(120, self.spin)
         self.after(4000, self._auto_ytupdate)
+        self.after(3000, self._fill_tags)          # 3.8: tags for new list columns
         self.set_alpha(self.alpha, save=False)
         if not self.setup_done:
             self.after(400, self.first_run_setup)
@@ -8013,6 +9159,11 @@ class Muzak(tk.Tk):
                                   cursor="hand2")
         self.mini_btn.pack(side="right", fill="y")
         self.mini_btn.bind("<Button-1>", lambda e: self.open_mini())
+        # 3.8: the Muzakk Editor gets its own button, right after Start Visualizer
+        self.editor_btn = BackLabel(top, text="♫ Muzakk Editor", fg="claude_hi", padx=16,
+                                    hover=True, cursor="hand2")
+        self.editor_btn.pack(side="right", fill="y")
+        self.editor_btn.bind("<Button-1>", lambda e: self.open_editor())
         self.vis_btn = BackLabel(top, text="► Start Visualizer", fg="claude_hi", padx=16,
                                  hover=True, cursor="hand2")
         self.vis_btn.pack(side="right", fill="y")
@@ -8025,9 +9176,13 @@ class Muzak(tk.Tk):
         self.header.configure(pady=8)
         self.header.pack(side="left", fill="x", expand=True)
         self.header.bind("<Button-3>", self._header_menu)
+        # 3.8: the version number opens the changelog
+        self.header.tag_bind("c_ver", "<Button-1>", lambda e: self.show_changelog())
+        self.header.tag_bind("c_ver", "<Enter>", lambda e: self.header.configure(cursor="hand2"))
+        self.header.tag_bind("c_ver", "<Leave>", lambda e: self.header.configure(cursor="arrow"))
         self._rule()
         for wd, off in ((self.header, 0), (self.theme_btn, -1), (self.mini_btn, -1),
-                        (self.settings_btn, -1), (self.vis_btn, -1)):
+                        (self.settings_btn, -1), (self.vis_btn, -1), (self.editor_btn, -1)):
             self._sized("header", wd, off)
 
         # bottom area, packed bottom-up
@@ -8060,15 +9215,27 @@ class Muzak(tk.Tk):
         self._sized("footer", self.footer)
         self._sized("footer", self.hints)
 
-        self.log = LogView(pg, lines=7)
-        self.log.pack(side="bottom", fill="x")
+        # 3.8: the information area is split: the log on the left, YouTube Music
+        # suggestions for what is playing on the right
+        # (a divider you can drag, like the one above; where it is is remembered)
+        info = self.info_panes = ttk.PanedWindow(pg, orient="horizontal")
+        info.pack(side="bottom", fill="x")
+        self.log = LogView(info, lines=7)
+        info.add(self.log, weight=3)
+        self.suggest = SuggestView(info, self._sugg_play, self._sugg_menu)
+        info.add(self.suggest, weight=2)
+        info.bind("<Configure>", self._info_placed, add="+")
+        info.bind("<ButtonRelease-1>", lambda e: self.after_idle(self._info_moved), add="+")
+        SongDrag(self.suggest, self._sugg_drag_paths, self._drop, self._drag_label)
         self._sized("log", self.log)
+        self._sized("log", self.suggest)
         self._rule("bottom")
 
         now = BackCanvas(pg)
         now.pack(side="bottom", fill="x")
         self.now_line = RichLine(now, size=12)
         self.now_line.pack(fill="x", pady=(6, 0))
+        SongDrag(self.now_line, self._now_drag_paths, self._drop, self._drag_label)
         prog = BackCanvas(now)
         prog.pack(fill="x", pady=(4, 2))
         self.pos_lbl = BackLabel(prog, text="0:00", width=7, anchor="w", fg="yellow")
@@ -8121,11 +9288,15 @@ class Muzak(tk.Tk):
         self._sized("side", self.tree)
         self.tree.bind("<<TreeviewSelect>>", lambda e: self.refresh_tracks())
         self.tree.bind("<Button-3>", self._tree_menu)
+        self.tree.on_activate = self._tree_activate
         panes.add(left, weight=1)
 
         self.tracklist = TrackList(panes, self.play_cursor, self._track_menu, self._drop,
                                    lambda: self._update_header())
         self.tracklist.empty_msg = "No tracks here.  Type /add to add a music folder."
+        self.tracklist.set_columns(self.list_columns)
+        self.tracklist.on_columns = self.set_list_columns
+        self.tracklist.on_header_menu = self._columns_menu
         panes.add(self.tracklist, weight=3)
         self._sized("list", self.tracklist)
 
@@ -8994,6 +10165,35 @@ class Muzak(tk.Tk):
 
     def _expand_log(self, on):
         self.log.set_lines(26 if on else 7)
+        info = self.info_panes                  # /help gets the full width (3.8)
+        shown = str(self.suggest) in info.panes()
+        if on and shown:
+            info.forget(self.suggest)
+        elif not on and not shown:
+            info.add(self.suggest, weight=2)
+            self.after_idle(lambda: self._info_placed(None, force=True))
+
+    # ---- the divider between messages and suggestions (3.8) --------------- #
+    def _info_placed(self, e, force=False):
+        """Put the divider where it was left (a fraction of the width)."""
+        info = self.info_panes
+        w = info.winfo_width()
+        if w < 200 or (self._info_done and not force) or len(info.panes()) < 2:
+            return
+        self._info_done = True
+        try:
+            info.sashpos(0, int(w * self.info_split))
+        except tk.TclError:
+            pass
+
+    def _info_moved(self):
+        info = self.info_panes
+        if len(info.panes()) < 2 or info.winfo_width() < 200:
+            return
+        frac = round(max(0.2, min(0.85, info.sashpos(0) / info.winfo_width())), 3)
+        if frac != self.info_split:
+            self.info_split = frac
+            self._save_settings()
 
     def c_help(self):
         self._expand_log(True)
@@ -10322,6 +11522,15 @@ class Muzak(tk.Tk):
             for x in (row, dot, lab, hint):
                 x.bind("<Button-1>", lambda e, k=k: flip(k))
         show()
+        cols = tk.Frame(ov.inner, bg=C["panel"])        # 3.8
+        cols.pack(fill="x", pady=(14, 0))
+        heading(cols, "Song list", "panel", size=10).pack(anchor="w")
+        self.flat_button(cols, "Song list columns", self.open_columns, "claude_hi",
+                         size=9).pack(anchor="w", pady=(4, 0))
+        tk.Label(cols, text="Show, hide, resize and order the columns. You can also drag a\n"
+                 "column's edge in the list's header, or right-click the header.",
+                 font=(MONO, 9), fg=C["dim"], bg=C["panel"], justify="left").pack(
+                     anchor="w", pady=(2, 0))
         upd = tk.Frame(ov.inner, bg=C["panel"])
         upd.pack(fill="x", pady=(14, 0))
         heading(upd, "Updates", "panel", size=10).pack(anchor="w")
@@ -10361,6 +11570,164 @@ class Muzak(tk.Tk):
         ov.buttons([("Close", ov.close, "claude_hi")])
         ov.keys["<Return>"] = ov.close
         ov.run()
+
+    # ---- song list columns (3.8) ------------------------------------------- #
+    def set_list_columns(self, cols):
+        self.list_columns = clean_columns(cols)
+        self.tracklist.set_columns(self.list_columns)
+        self._save_settings()
+        self._fill_tags()
+
+    def _column_shown(self, key, on):
+        cols = [c for c in self.list_columns if c[0] != key]
+        if on:
+            cols.append([key, None])
+        if key != "title" or on:
+            self.set_list_columns(cols)
+
+    def _columns_menu(self, x, y):
+        """Right-click on the list's header: tick the columns to show."""
+        m = self._menu()
+        shown = {k for k, _ in self.list_columns}
+        self._col_vars = {}
+        for key, (name, *_rest) in LIST_COLS.items():
+            v = tk.BooleanVar(self, key in shown)
+            self._col_vars[key] = v
+            label = "Title" if key == "title" else name.title().replace("Kbps", "Bitrate")
+            m.add_checkbutton(label=label, variable=v,
+                              state="disabled" if key == "title" else "normal",
+                              command=lambda k=key, v=v: self._column_shown(k, v.get()))
+        m.add_separator()
+        m.add_command(label="Fit widths to the window",
+                      command=lambda: self.set_list_columns(
+                          [[k, None] for k, _ in self.list_columns]))
+        m.add_command(label="Song list columns…", command=self.open_columns)
+        self.popup_menu(m, x, y)
+
+    @staticmethod
+    def _col_name(key):
+        return {"num": "Track #", "bitrate": "Bitrate (kbps)", "file": "File name"}.get(
+            key, LIST_COLS[key][0].title())
+
+    def open_columns(self):
+        """Choose, order and size the song list's columns. Changes show at once."""
+        ov = Overlay(self, "Song list columns",
+                     note="Click a column to show or hide it. Width is in characters; "
+                          "\"auto\" columns share the free space. Drag a column's edge "
+                          "in the list's header to resize it there.")
+        body = tk.Frame(ov.inner, bg=C["panel"])
+        body.pack(fill="x")
+
+        def width_of(key):
+            for k, w in self.tracklist._layout():
+                if k == key:
+                    return w
+            return LIST_COLS[key][1] or 20
+
+        def change(cols):
+            self.set_list_columns(cols)
+            build()
+
+        def flip(key):
+            on = key not in [k for k, _ in self.list_columns]
+            if key == "title":
+                return
+            self._column_shown(key, on)
+            build()
+
+        def resize(key, d):
+            cols = [list(c) for c in self.list_columns]
+            for c in cols:
+                if c[0] == key:
+                    c[1] = width_of(key) + d
+            change(cols)
+
+        def auto(key):
+            change([[k, None if k == key else w] for k, w in self.list_columns])
+
+        def move(key, d):
+            cols = [list(c) for c in self.list_columns]
+            i = [k for k, _ in cols].index(key)
+            j = max(0, min(len(cols) - 1, i + d))
+            cols[i], cols[j] = cols[j], cols[i]
+            change(cols)
+
+        def build():
+            for w in body.winfo_children():
+                w.destroy()
+            shown = dict((k, w) for k, w in self.list_columns)
+            order = [k for k, _ in self.list_columns] + [k for k in LIST_COLS if k not in shown]
+            for n, key in enumerate(order):
+                on = key in shown
+                row = tk.Frame(body, bg=C["panel"], padx=6, pady=2)
+                row.pack(fill="x")
+                head = tk.Frame(row, bg=C["panel"], cursor="hand2" if key != "title" else "")
+                head.pack(side="left")
+                dot = tk.Label(head, text="●" if on else "○", font=(MONO, 10), bg=C["panel"],
+                               fg=C["claude"] if on else C["dim"])
+                dot.pack(side="left")
+                lab = tk.Label(head, text=" " + self._col_name(key).ljust(15),
+                               font=(MONO, 10, "bold"), bg=C["panel"],
+                               fg=C["fg"] if on else C["dim"])
+                lab.pack(side="left")
+                for x in (head, dot, lab):
+                    x.bind("<Button-1>", lambda e, k=key: flip(k))
+                if not on:
+                    tk.Label(row, text="hidden", font=(MONO, 9), fg=C["dim"],
+                             bg=C["panel"]).pack(side="left", padx=(8, 0))
+                    continue
+                w = shown[key]
+                is_auto = w is None and LIST_COLS[key][1] is None
+                tk.Label(row, text=("auto" if is_auto else str(w or LIST_COLS[key][1])).rjust(5),
+                         font=(MONO, 10), width=6, fg=C["yellow"], bg=C["panel"]).pack(side="left")
+                for text, fn in (("-", lambda k=key: resize(k, -2)),
+                                 ("+", lambda k=key: resize(k, 2)),
+                                 ("auto", lambda k=key: auto(k)),
+                                 ("Up", lambda k=key: move(k, -1)),
+                                 ("Down", lambda k=key: move(k, 1))):
+                    b = self.flat_button(row, text, fn, "claude_hi", size=9)
+                    b.pack(side="left", padx=(4, 0))
+                    if (text == "auto" and (is_auto or LIST_COLS[key][1] is not None and w is None)) \
+                            or (text == "Up" and n == 0) \
+                            or (text == "Down" and n == len(shown) - 1):
+                        b.configure(state="disabled")
+
+        build()
+        ov.buttons([("Reset to default", lambda: change(LIST_COLS_DEFAULT), "yellow"),
+                    ("Close", ov.close, "claude_hi")])
+        ov.keys["<Return>"] = ov.close
+        ov.run()
+
+    def _fill_tags(self):
+        """3.8: libraries scanned before 3.8 lack year/genre/bitrate. When one of
+        those columns is shown, read them once in the background (files are only
+        read; library.json only gains the new keys)."""
+        if self._tag_fill or not any(k in LIST_COLS_TAGS for k, _ in self.list_columns):
+            return
+        todo = [p for p, t in self.tracks.items() if "year" not in t]
+        if not todo:
+            return
+        self._tag_fill = True
+
+        def work():
+            got = {}
+            for p in todo:
+                t = read_track(p) if os.path.exists(p) else None
+                got[p] = {k: (t or {}).get(k, "" if k != "bitrate" else 0)
+                          for k in LIST_COLS_TAGS}
+            return got
+
+        def done(got, e):
+            self._tag_fill = False
+            if e or not got:
+                return
+            for p, extra in got.items():
+                if p in self.tracks:
+                    self.tracks[p].update(extra)
+            save_json(LIBRARY_FILE, list(self.tracks.values()))
+            self.tracklist.render()
+
+        self.bg(work, done)
 
     def show_changelog(self):
         """3.5: what changed in each version (assets/CHANGELOG.md, shipped with the
@@ -10936,7 +12303,12 @@ class Muzak(tk.Tk):
     def refresh_tree(self):
         sel = self.tree.selection()
         prev = sel[0] if sel else ALL_ARTISTS
-        open_items = {a for a in self.tree.get_children() if self.tree.item(a, "open")}
+        # 3.8: artists are inside All Artists (it folds like Playlists), so look one
+        # level deeper for what was open
+        nodes = list(self.tree.get_children())
+        if self.tree.exists(ALL_ARTISTS):
+            nodes += list(self.tree.get_children(ALL_ARTISTS))
+        open_items = {a for a in nodes if self.tree.item(a, "open")}
         first = not self.tree.exists(PLAYLISTS)
         self.tree.delete(*self.tree.get_children())
         self._drop_hl = None
@@ -10945,13 +12317,15 @@ class Muzak(tk.Tk):
                          open=first or PLAYLISTS in open_items)
         for name in self.playlists:
             self.tree.insert(PLAYLISTS, "end", iid="p\u0001" + name, text=name, tags=("pl",))
-        self.tree.insert("", "end", iid=ALL_ARTISTS, text="♫ All Artists", tags=("all",))
+        self.tree.insert("", "end", iid=ALL_ARTISTS, text="♫ All Artists", tags=("all",),
+                         open=first or ALL_ARTISTS in open_items)
         artists = {}
         for t in self.tracks.values():
             artists.setdefault(t["artist"], set()).add(t["album"])
         for a in sorted(artists, key=str.casefold):
             aid = "a\u0001" + a
-            self.tree.insert("", "end", iid=aid, text=a, open=aid in open_items, tags=("artist",))
+            self.tree.insert(ALL_ARTISTS, "end", iid=aid, text=a, open=aid in open_items,
+                             tags=("artist",))
             for al in sorted(artists[a], key=str.casefold):
                 self.tree.insert(aid, "end", iid="l\u0001" + a + "\u0001" + al, text=al,
                                  tags=("album",))
@@ -11010,7 +12384,7 @@ class Muzak(tk.Tk):
         kind, a, b = self._sel()
         parts = [("✻ ", "sym claude"), (APP_NAME, "claude bold")]
         if BUILD_TAG:
-            parts += [(f"  {BUILD_TAG}", "yellow")]
+            parts += [(f"  {BUILD_TAG}", "yellow c_ver")]
         parts += [("   │  ", "faint"), (f"{len(self.tracks)} tracks", "dim")]
         if self.dl_pending:
             parts += [("   │  ", "faint"), (f"downloading {len(self.dl_pending)}…", "red")]
@@ -11072,10 +12446,12 @@ class Muzak(tk.Tk):
         t = self.meta(path)
         if not t:
             return
-        if self.up_next and self.up_next[0] == path:
+        queued = bool(self.up_next and self.up_next[0] == path)
+        if queued:
             self.up_next.pop(0)
         elif path in self.queue_paths:
             self.anchor = path
+        self._suggest_for(path, queued)
         if record and self.current and self.current != path:
             self.history.append(self.current)
             self.history = self.history[-200:]
@@ -11097,6 +12473,117 @@ class Muzak(tk.Tk):
         self._update_now()
         self._update_header()
         self._queue_next()
+
+    # ---- suggestions (3.8) ---------------------------------------------- #
+    def _suggest_for(self, path, queued=False):
+        """New suggestions when the user starts a song anywhere in the player (even
+        in the same playlist). Kept for next/prev, the automatic next song, queued
+        songs, restarts, and while playing from the suggestions list itself."""
+        from_list = (self._sugg_playing and self.queue_paths is self._sugg_queue
+                     and path in self.queue_paths)
+        self._sugg_playing = from_list
+        self.suggest.set_playing(path if from_list else None)
+        keep = queued or self._auto_play or from_list or path == self.current
+        if self._sugg_seed is not None and (keep or path == self._sugg_seed):
+            return
+        self._sugg_seed = path
+        t = self.meta(path)
+        self._sugg_req += 1
+        req = self._sugg_req
+        seed = f"{t['title']} - {t['track_artist'] or t['artist']}"
+        cached = self._sugg_cache.get(path)
+        if cached is not None:
+            return self.suggest.show(cached, None, seed)
+        self.suggest.show([], ("Asking YouTube Music…", "yellow"), seed)
+        yt = self.youtube
+        plain = path.startswith("yt:") and ":" not in path[3:]
+
+        def work():
+            vid = path[3:] if plain else yt.ytm_song(
+                f"{t['title']} {t['track_artist'] or t['artist']}")
+            return yt.ytm_radio(vid, 20) if vid else []
+
+        def done(rows, e):
+            if req != self._sugg_req:
+                return                   # something newer started meanwhile
+            if e:
+                self._sugg_seed = None                     # try again next time
+                return self.suggest.show([], ("Couldn't reach YouTube Music", "red"))
+            self._sugg_cache[path] = rows
+            self.suggest.show(rows, None if rows else ("No suggestions for this song", "dim"))
+
+        self.bg(work, done)
+
+    def _sugg_track(self, i):
+        """The suggestion as a YouTube track the rest of the player knows."""
+        m = self.suggest.rows[i]
+        if m["path"] not in self.yt:
+            self.yt[m["path"]] = dict(m)
+        return m["path"]
+
+    def _sugg_play(self, i):
+        """Play a suggestion; the rest of the list follows it like a playlist, and
+        the list stays as it is (it is now the playing context)."""
+        if self.youtube.problem():
+            return self.err(f"YouTube unavailable: {self.youtube.problem()}.")
+        paths = [self._sugg_track(j) for j in range(len(self.suggest.rows))]
+        path = paths[i]
+        self.yt[path]["_fresh"] = True      # goes to the top of the history when played
+        self._yt_req += 1                   # a pending /play must not take over
+        self.queue_paths, self.anchor = paths[i:], path
+        self._sugg_queue = self.queue_paths
+        self._sugg_playing = True           # the list stays as it is
+        self.play_path(path)
+        self.ok(("Now playing  ", "dim"), *self._track_parts(self.yt[path]))
+
+    def _sugg_drag_paths(self, e):
+        i = self.suggest._row_at(e.y)
+        return [self._sugg_track(i)] if i is not None else []
+
+    def _drag_label(self, paths):
+        m = self.meta(paths[0]) or {}
+        return "♪ " + m.get("title", "") if len(paths) == 1 else f"♪ {len(paths)} songs"
+
+    def _now_drag_paths(self, e):
+        """3.8: the now-playing line can be dragged onto a playlist too."""
+        return [self.current] if self.current and self.engine.playing and \
+            self.meta(self.current) else []
+
+    def _sugg_queue(self, i):
+        path = self._sugg_track(i)
+        self.yt[path]["_fresh"] = True
+        self.up_next.append(path)
+        self.ok(("Queued  ", "dim"), *self._track_parts(self.yt[path]))
+        self.sub(f"position {len(self.up_next)} in queue")
+        if not self.engine.playing:
+            self.next()
+        self._queue_next()
+
+    def _sugg_menu(self, i, x, y):
+        path = self._sugg_track(i)
+        m = self._menu()
+        m.add_command(label="Play", command=lambda: self._sugg_play(i))
+        m.add_command(label="Add to queue", command=lambda: self._sugg_queue(i))
+        m.add_cascade(label="Add to playlist", menu=self._playlist_menu(m, [path]))
+        m.add_separator()
+        m.add_command(label="Copy YouTube link", command=lambda: self._copy_links([path]))
+        if DOWNLOADS:
+            m.add_command(label=f"Download to {MUZAKK_DIRNAME}",
+                          command=lambda: self.download([path]))
+        m.add_separator()
+        m.add_command(label="Refresh suggestions", command=self._sugg_refresh)
+        self.popup_menu(m, x, y)
+
+    def _sugg_refresh(self):
+        if self.current:
+            seed = self._sugg_seed or self.current
+            self._sugg_cache.pop(seed, None)
+            self._sugg_seed, self._sugg_playing = None, False
+            cur, self.current = self.current, None      # not "the same song" this once
+            try:
+                self._suggest_for(seed)
+            finally:
+                self.current = cur
 
     def _following(self, path):
         """Track that should follow `path` automatically, or None to stop."""
@@ -11165,6 +12652,23 @@ class Muzak(tk.Tk):
         else:
             self._play_first()
 
+    def _tree_activate(self, iid):
+        """3.8: double-clicking a playlist's name plays its first song."""
+        if not iid.startswith("p\u0001"):
+            return
+        if self.tree.selection() != (iid,) and self.tree.selection() != iid:
+            self.tree.selection_set(iid)
+        self.refresh_tracks()
+        if not self.view:
+            return self.err(f"{iid[2:]} is empty: drag songs onto it first.")
+        self._yt_req += 1
+        self.queue_paths = list(self.view)
+        p = self.anchor = self.view[0]
+        self.play_path(p)
+        self.tracklist.select_path(p)
+        self.ok(("Now playing  ", "dim"), *self._track_parts(self.meta(p)),
+                ("   from ", "dim"), (iid[2:], "yellow"))
+
     def _play_first(self):
         if self.view:
             self.queue_paths = list(self.view)
@@ -11211,6 +12715,13 @@ class Muzak(tk.Tk):
         self._update_now()
 
     def next(self):
+        self._auto_play = True              # 3.8: the suggestions stay
+        try:
+            self._next()
+        finally:
+            self._auto_play = False
+
+    def _next(self):
         if self.up_next:
             return self.play_path(self.up_next[0])
         q = self._context()
@@ -11226,6 +12737,13 @@ class Muzak(tk.Tk):
         self.play_path(q[i % len(q)])
 
     def prev(self):
+        self._auto_play = True
+        try:
+            self._prev()
+        finally:
+            self._auto_play = False
+
+    def _prev(self):
         if self.engine.playing and self.current and self.engine.position() > 3:
             return self.engine.seek(0, self.current)
         if self.shuffle and self.history:
@@ -11662,7 +13180,11 @@ class Muzak(tk.Tk):
             while True:
                 kind, path = self.engine.events.get_nowait()
                 if kind == "track":            # seamless transition already happened
-                    self._became_current(path)
+                    self._auto_play = True
+                    try:
+                        self._became_current(path)
+                    finally:
+                        self._auto_play = False
                 elif kind == "mix":            # experimental BPM-matched blend started
                     if path:
                         self.sub(path)
@@ -11674,7 +13196,11 @@ class Muzak(tk.Tk):
                     self.sub(msg[:200])
                     self.sub("If this keeps happening, try /ytupdate.")
                 elif path:                     # couldn't chain (e.g. sample-rate change)
-                    self.play_path(path)
+                    self._auto_play = True
+                    try:
+                        self.play_path(path)
+                    finally:
+                        self._auto_play = False
                 else:                          # end of list, repeat off
                     self.stop()
         except queue.Empty:
@@ -11709,6 +13235,8 @@ class Muzak(tk.Tk):
                                   "export_choice": self.export_choice, "font": self.font_pick,
                                   "font_sizes": self.font_sizes,
                                   "fx_controls": self.fx_shown,
+                                  "list_columns": self.list_columns,
+                                  "info_split": self.info_split,
                                   "visualizer": self.vis_index,
                                   "visualizer_name": VISUALIZERS[self.vis_index].name,
                                   "vis_mods": self.vis_mods,

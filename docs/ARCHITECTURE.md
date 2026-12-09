@@ -5,7 +5,7 @@
 ## 1. Globals and paths (lines ~1-105)
 - Imports. A missing dependency prints the pip hint and exits. At import, `EasyID3.RegisterTXXXKey("muzakked", "MUZAKKED")` registers the tag the editor writes.
 - `APP_NAME`, `__version__` (stale "2.2.0", see CLAUDE.md), `EXTENSIONS = {.mp3, .flac, .wav}`. Pillow (`Image`, `ImageTk`) is an optional import used only for backgrounds.
-- Side-tree ids: `ALL_ARTISTS = "\0all"`, `YT_HISTORY = "\0yt"`, `PLAYLISTS = "\0pl"`, playlists = `"p\x01<name>"`. `HISTORY_MAX = 300`.
+- Side-tree ids: `ALL_ARTISTS = "\0all"`, `YT_HISTORY = "\0yt"`, `PLAYLISTS = "\0pl"`, playlists = `"p\x01<name>"`. `HISTORY_MAX = 1000` (3.8; was 300).
 - `_data_dir()` gives `%APPDATA%\Muzakk Player` on Windows and `$XDG_DATA_HOME/muzakk-player` (default `~/.local/share/muzakk-player`) on Linux.
 - Data files in DATA_DIR: `library.json` (list of track dicts), `settings.json`, `youtube_history.json`, `playlists.json`, `downloads.json` (yt path -> local file), `yt-dlp.pyz` (self-updated yt-dlp), `yt-selftest.txt`.
 - `RES_DIR` is `sys._MEIPASS` when frozen and the script folder otherwise. This is where the `assets/` and `DOWNLOADS_ENABLED` marker are looked up.
